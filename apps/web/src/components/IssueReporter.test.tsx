@@ -177,7 +177,7 @@ describe('IssueReporter', () => {
     fireEvent.change(input);
 
     await waitFor(() =>
-      expect(screen.getByText('the image could not be read')).toBeInTheDocument(),
+      expect(screen.getByText('The image could not be read.')).toBeInTheDocument(),
     );
   });
 });

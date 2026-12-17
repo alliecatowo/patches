@@ -21,6 +21,11 @@ const NEW_ISSUE_URL = 'https://github.com/alliecatowo/patches/issues/new';
 const REPORT_DOWNLOAD_NAME = 'patches-report.json';
 
 type DownloadState = 'idle' | 'requested' | 'error';
+type ScreenshotState =
+  | { status: 'empty' }
+  | { status: 'reading' }
+  | { status: 'attached'; name: string; dataUrl: string }
+  | { status: 'failed'; message: string };
 
 export interface IssueReporterProps {
   /** `floating` = bottom-corner chip (error screens); `inline` = Settings entry. */
@@ -79,10 +84,12 @@ function IssueReportModal({ onClose }: { onClose: () => void }): JSX.Element {
   const [description, setDescription] = useState('');
   const handle = session?.actor.handle;
   const [includedHandle, setIncludedHandle] = useState<string>();
-  const [screenshot, setScreenshot] = useState<string | undefined>(undefined);
-  const [screenshotNote, setScreenshotNote] = useState<string | undefined>(undefined);
+  const [screenshot, setScreenshot] = useState<ScreenshotState>({ status: 'empty' });
   const [state, setState] = useState<DownloadState>('idle');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const screenshotRead = useRef(0);
+  const isReading = screenshot.status === 'reading';
+  const canRemoveScreenshot = isReading || screenshot.status === 'attached';
 
   /**
    * Attach path: the device's own image picker (photo library on iOS PWA, files on
@@ -90,32 +97,47 @@ function IssueReportModal({ onClose }: { onClose: () => void }): JSX.Element {
    * one that makes sense: live capture would show the reporter itself, not the bug.
    */
   function pickScreenshotFile(): void {
-    setScreenshotNote(undefined);
     fileInputRef.current?.click();
   }
 
   async function onScreenshotFile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const file = event.target.files?.[0];
+    const file = event.currentTarget.files?.[0];
     // Allow re-picking the same file after detach: clear the input's value.
-    event.target.value = '';
+    event.currentTarget.value = '';
     if (file === undefined) return;
-    const result = await fileToScreenshotDataUrl(file);
-    if ('dataUrl' in result) {
-      setScreenshot(result.dataUrl);
-      setScreenshotNote(`screenshot attached (${Math.round(result.dataUrl.length / 1024)} KiB)`);
-    } else {
-      setScreenshot(undefined);
-      setScreenshotNote(
-        result.reason === 'unsupported'
-          ? 'that file is not a supported image'
-          : result.reason === 'too-large'
-            ? 'screenshot was too large to attach'
-            : 'the image could not be read',
-      );
+
+    const read = ++screenshotRead.current;
+    setScreenshot({ status: 'reading' });
+    setState('idle');
+    const result = await fileToScreenshotDataUrl(file).catch(
+      () =>
+        ({
+          ok: false,
+          reason: 'unreadable',
+        }) as const,
+    );
+    if (read !== screenshotRead.current) return;
+    if (result.ok) {
+      setScreenshot({ status: 'attached', name: file.name, dataUrl: result.dataUrl });
+      return;
     }
+    const message =
+      result.reason === 'unsupported'
+        ? 'Choose a supported image file.'
+        : result.reason === 'too-large'
+          ? 'The screenshot is too large to attach.'
+          : 'The image could not be read.';
+    setScreenshot({ status: 'failed', message });
+  }
+
+  function removeScreenshot(): void {
+    screenshotRead.current += 1;
+    setScreenshot({ status: 'empty' });
+    setState('idle');
   }
 
   function downloadReport(): void {
+    if (isReading) return;
     try {
       const optedInHandle = handle !== undefined && handle === includedHandle ? handle : undefined;
       const bundle = buildWebDiagnosticsBundle({
@@ -123,7 +145,7 @@ function IssueReportModal({ onClose }: { onClose: () => void }): JSX.Element {
           optedInHandle === undefined || optedInHandle.startsWith('@')
             ? optedInHandle
             : `@${optedInHandle}`,
-        screenshotDataUrl: screenshot,
+        screenshotDataUrl: screenshot.status === 'attached' ? screenshot.dataUrl : undefined,
         notes: description.trim() === '' ? undefined : description.trim(),
       });
       downloadBundle(JSON.stringify(bundle, null, 2));
@@ -178,12 +200,34 @@ function IssueReportModal({ onClose }: { onClose: () => void }): JSX.Element {
             onClick={pickScreenshotFile}
             onPointerDown={steadyTap}
           >
-            {screenshot === undefined ? 'Attach screenshot' : 'Replace screenshot'}
+            {canRemoveScreenshot ? 'Replace screenshot' : 'Attach screenshot'}
           </button>
-          {screenshotNote === undefined ? null : (
-            <span className={styles.note}>{screenshotNote}</span>
-          )}
+          {canRemoveScreenshot ? (
+            <button
+              type="button"
+              className={styles.controlButton}
+              onClick={removeScreenshot}
+              onPointerDown={steadyTap}
+            >
+              Remove screenshot
+            </button>
+          ) : null}
         </div>
+        <div aria-live="polite" className={styles.note}>
+          {isReading ? 'Preparing screenshot…' : null}
+          {screenshot.status === 'failed' ? screenshot.message : null}
+          {screenshot.status === 'attached' ? `Attached ${screenshot.name}` : null}
+        </div>
+        {screenshot.status === 'attached' ? (
+          <img
+            className={styles.screenshot}
+            src={screenshot.dataUrl}
+            alt="Screenshot attached to this report"
+          />
+        ) : null}
+        <p className={styles.hint}>
+          Review the report and any screenshot for private details before posting on GitHub.
+        </p>
 
         {handle === undefined || handle === '' ? null : (
           <label className={styles.checkbox}>
@@ -217,6 +261,7 @@ function IssueReportModal({ onClose }: { onClose: () => void }): JSX.Element {
           <button
             type="button"
             className={styles.primaryButton}
+            disabled={isReading}
             onClick={downloadReport}
             onPointerDown={steadyTap}
           >

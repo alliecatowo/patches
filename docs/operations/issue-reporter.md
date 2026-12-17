@@ -35,6 +35,10 @@ report**. The file includes the description and the redacted app details. The
 browser handles the download, and the dialog points to where the user can open
 a GitHub issue and attach the file once connected.
 
+The form previews the selected screenshot and offers a remove action. Downloading
+is paused while a replacement is prepared. Review the file and screenshot for
+private details before attaching them to a GitHub issue.
+
 The form only requests a local download. It can do this when the connection
 drops after the form opens. If creating the download fails, the form keeps the
 description and lets the user try again. The Playwright check in

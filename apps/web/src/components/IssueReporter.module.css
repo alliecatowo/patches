@@ -85,6 +85,15 @@
   margin-bottom: 0.6rem;
 }
 
+.screenshot {
+  display: block;
+  max-width: 100%;
+  max-height: 7rem;
+  margin-top: 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
 .checkbox {
   display: flex;
   align-items: center;
@@ -117,6 +126,11 @@
   color: var(--bg);
   font-size: 0.85rem;
   cursor: pointer;
+}
+
+.primaryButton:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .failure p {
