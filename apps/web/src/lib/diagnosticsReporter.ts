@@ -4,6 +4,7 @@ import {
   DIAGNOSTICS_SCREENSHOT_MAX_CHARS,
   MAX_DIAGNOSTICS_BREADCRUMBS,
   MAX_DIAGNOSTICS_BUNDLE_BYTES,
+  isKnownWebVitalsRoutePattern,
   pathToRoutePattern,
   redactDiagnosticsText,
   type DiagnosticsBundle,
@@ -61,7 +62,8 @@ function breadcrumbDetail(kind: WebBreadcrumb['kind'], detail: string): string {
   const sequence = Number(match?.[1]);
   const path = match?.[2];
   if (!Number.isSafeInteger(sequence) || sequence < 1 || path === undefined) return '/:unknown';
-  return `#${String(sequence)} ${pathToRoutePattern(path)}`;
+  const pattern = isKnownWebVitalsRoutePattern(path) ? path : pathToRoutePattern(path);
+  return `#${String(sequence)} ${pattern}`;
 }
 
 export function recordWebBreadcrumb(

@@ -154,7 +154,7 @@ describe('breadcrumb persistence across reloads (B-162)', () => {
     expect(webBreadcrumbs().at(-1)?.detail).toBe('#2 /settings/:section');
   });
 
-  it('rewrites legacy route details without losing sequence, timing, or other breadcrumbs', () => {
+  it('keeps normalized route details and other breadcrumbs across successive restores', () => {
     const at = '2026-08-25T00:00:00.000Z';
     const legacyDetails = [
       '#4 /%40synthetic-profile',
@@ -187,6 +187,10 @@ describe('breadcrumb persistence across reloads (B-162)', () => {
     expect(window.sessionStorage.getItem(DIAGNOSTICS_BREADCRUMB_STORAGE_KEY)).toBe(
       JSON.stringify({ v: 1, routeCounter: 7, crumbs: safeCrumbs }),
     );
+
+    resetWebReporterForTests();
+    installGlobalCollectors();
+    expect(buildWebDiagnosticsBundle({}).breadcrumbs).toEqual(safeCrumbs);
 
     recordRoute('/t/synthetic-tag');
     expect(webBreadcrumbs().at(-1)?.detail).toBe('#8 /t/:tag');
