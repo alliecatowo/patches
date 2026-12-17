@@ -41,20 +41,22 @@ export interface CredentialStore {
   list(): Promise<AccountSummary[]>;
 }
 
-function configDir(): string {
-  const xdg = process.env.XDG_CONFIG_HOME;
-  const base = xdg !== undefined && xdg.trim() !== '' ? xdg : join(homedir(), '.config');
-  return join(base, 'patches');
+function configDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_CONFIG_HOME;
+  if (xdg !== undefined && xdg.trim() !== '') return join(xdg, 'patches');
+  const home = env.HOME;
+  const resolvedHome = home !== undefined && home.trim() !== '' ? home : homedir();
+  return join(resolvedHome, '.config', 'patches');
 }
 
 /** Account metadata only, never secrets — see module doc on `KeyringCredentialStore`. */
-export function accountsIndexPath(): string {
-  return join(configDir(), 'accounts.json');
+export function accountsIndexPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(configDir(env), 'accounts.json');
 }
 
 /** The insecure fallback store's file, guarded by `FileCredentialStore`'s constructor. */
-export function credentialsFilePath(): string {
-  return join(configDir(), 'credentials.json');
+export function credentialsFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(configDir(env), 'credentials.json');
 }
 
 function accountKey(nodeOrigin: string, userId: string): string {
@@ -78,9 +80,96 @@ function resolveByNode<T extends { nodeOrigin: string; userId: string }>(
   return forNode.length === 1 ? forNode[0] : undefined;
 }
 
+function errnoCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+  const { code } = error as { code?: unknown };
+  return typeof code === 'string' ? code : undefined;
+}
+
+export type CredentialStoreFsErrorCode = 'EACCES' | 'EPERM' | 'EROFS';
+
+/**
+ * Thrown when the credential store's file or parent directory cannot be read or
+ * written due to filesystem permissions or a read-only filesystem. Never
+ * silently downgraded to an empty store or to another backend.
+ */
+export class CredentialStorePermissionError extends Error {
+  readonly code: CredentialStoreFsErrorCode;
+  readonly path: string;
+  readonly operation: 'read' | 'write';
+
+  constructor(
+    operation: 'read' | 'write',
+    path: string,
+    code: CredentialStoreFsErrorCode,
+    options?: ErrorOptions,
+  ) {
+    const detail = code === 'EROFS' ? 'read-only filesystem' : 'permission denied';
+    super(
+      `Cannot ${operation} credential file at ${path} (${detail}: ${code}). Check file and directory permissions.`,
+      options,
+    );
+    this.name = 'CredentialStorePermissionError';
+    this.code = code;
+    this.path = path;
+    this.operation = operation;
+  }
+}
+
+/**
+ * Thrown when the OS keyring backend is locked or unavailable at runtime.
+ * Never silently falls back to plaintext file storage (spec §37).
+ */
+export class CredentialStoreBackendError extends Error {
+  readonly operation: 'read' | 'write' | 'delete';
+
+  constructor(operation: 'read' | 'write' | 'delete', cause: unknown) {
+    const rawDetail = cause instanceof Error ? cause.message : String(cause);
+    const firstLine = rawDetail.split('\n')[0]?.trim() ?? '';
+    const detail = firstLine === '' ? 'backend unavailable' : firstLine;
+    super(
+      `OS keyring failed while attempting to ${operation} credentials (${detail}). Unlock your system keyring, or pass --allow-insecure-credential-file to opt into plaintext file storage.`,
+      { cause },
+    );
+    this.name = 'CredentialStoreBackendError';
+    this.operation = operation;
+  }
+}
+
+export function isCredentialStoreError(
+  error: unknown,
+): error is CredentialStorePermissionError | CredentialStoreBackendError {
+  return (
+    error instanceof CredentialStorePermissionError || error instanceof CredentialStoreBackendError
+  );
+}
+
+function asPermissionError(
+  operation: 'read' | 'write',
+  path: string,
+  error: unknown,
+): CredentialStorePermissionError | undefined {
+  const code = errnoCode(error);
+  if (code === 'EACCES' || code === 'EPERM') {
+    return new CredentialStorePermissionError(operation, path, code, { cause: error });
+  }
+  if (operation === 'write' && code === 'EROFS') {
+    return new CredentialStorePermissionError(operation, path, code, { cause: error });
+  }
+  return undefined;
+}
+
 async function readJsonFile<T>(path: string, fallback: T): Promise<T> {
-  // Corrupt/truncated JSON falls back (and is quarantined) rather than crashing launch.
-  return readJsonOr(path, fallback);
+  try {
+    // Corrupt/truncated JSON falls back (and is quarantined) rather than crashing launch,
+    // while EACCES/EPERM is rethrown so permission-denied credential files are never treated
+    // as signed-out or quarantined.
+    return await readJsonOr(path, fallback, { rethrowPermissionErrors: true });
+  } catch (error) {
+    const permissionError = asPermissionError('read', path, error);
+    if (permissionError !== undefined) throw permissionError;
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +236,7 @@ export class FileCredentialStore implements CredentialStore {
     this.path = options.path ?? credentialsFilePath();
     this.warn = options.warn ?? ((message) => process.stderr.write(`${message}\n`));
     this.warn(
-      `patches: no OS keyring is available — storing refresh tokens in plaintext at ${this.path} ` +
+      `patches: storing refresh tokens in plaintext at ${this.path} ` +
         '(mode 0600). This is less secure than the system keyring.',
     );
   }
@@ -158,11 +247,17 @@ export class FileCredentialStore implements CredentialStore {
   }
 
   private async writeAll(entries: readonly StoredCredential[]): Promise<void> {
-    // Temp file + rename (mode forced to 0600 against umask widening, research note §4).
-    await writeFileAtomic(this.path, `${JSON.stringify(entries, null, 2)}\n`, {
-      mode: 0o600,
-      dirMode: 0o700,
-    });
+    try {
+      // Temp file + rename (mode forced to 0600 against umask widening, research note §4).
+      await writeFileAtomic(this.path, `${JSON.stringify(entries, null, 2)}\n`, {
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+    } catch (error) {
+      const permissionError = asPermissionError('write', this.path, error);
+      if (permissionError !== undefined) throw permissionError;
+      throw error;
+    }
   }
 
   async get(nodeOrigin: string, userId?: string): Promise<StoredCredential | undefined> {
@@ -201,22 +296,22 @@ export interface KeyringEntryLike {
   deletePassword(): boolean;
 }
 
-interface KeyringModule {
+export interface KeyringModuleLike {
   Entry: new (service: string, username: string) => KeyringEntryLike;
 }
 
 const KEYRING_SERVICE = 'patches';
 
-let keyringModulePromise: Promise<KeyringModule | undefined> | undefined;
+let keyringModulePromise: Promise<KeyringModuleLike | undefined> | undefined;
 
 /**
  * Imported dynamically and defensively (spec §37, docs/research/infra-and-security-libs.md
  * §4): `@napi-rs/keyring` can fail to load on headless/Termux environments with no D-Bus
  * secret-service and no `keyutils`, and that must never crash the whole CLI.
  */
-async function loadKeyring(): Promise<KeyringModule | undefined> {
+async function loadKeyring(): Promise<KeyringModuleLike | undefined> {
   keyringModulePromise ??= import('@napi-rs/keyring').then(
-    (module_) => module_ as unknown as KeyringModule,
+    (module_) => module_ as unknown as KeyringModuleLike,
     () => undefined,
   );
   return keyringModulePromise;
@@ -235,7 +330,21 @@ async function writeAccountsIndex(
   path: string,
   accounts: readonly AccountSummary[],
 ): Promise<void> {
-  await writeFileAtomic(path, `${JSON.stringify({ accounts }, null, 2)}\n`);
+  try {
+    await writeFileAtomic(path, `${JSON.stringify({ accounts }, null, 2)}\n`);
+  } catch (error) {
+    const permissionError = asPermissionError('write', path, error);
+    if (permissionError !== undefined) throw permissionError;
+    throw error;
+  }
+}
+
+export interface KeyringCredentialStoreOptions {
+  indexPath?: string | undefined;
+  /** Environment used to resolve `XDG_CONFIG_HOME` / `HOME` when `indexPath` is omitted. */
+  env?: NodeJS.ProcessEnv | undefined;
+  /** Overridable for tests so unit tests never touch the host OS keyring. */
+  keyring?: KeyringModuleLike | undefined;
 }
 
 /**
@@ -246,9 +355,16 @@ async function writeAccountsIndex(
  */
 export class KeyringCredentialStore implements CredentialStore {
   private readonly indexPath: string;
+  private readonly injectedKeyring: KeyringModuleLike | undefined;
 
-  constructor(options: { indexPath?: string } = {}) {
-    this.indexPath = options.indexPath ?? accountsIndexPath();
+  constructor(options: KeyringCredentialStoreOptions = {}) {
+    this.indexPath = options.indexPath ?? accountsIndexPath(options.env);
+    this.injectedKeyring = options.keyring;
+  }
+
+  private async resolveKeyring(): Promise<KeyringModuleLike | undefined> {
+    if (this.injectedKeyring !== undefined) return this.injectedKeyring;
+    return loadKeyring();
   }
 
   private async resolveSummary(
@@ -261,27 +377,38 @@ export class KeyringCredentialStore implements CredentialStore {
   async get(nodeOrigin: string, userId?: string): Promise<StoredCredential | undefined> {
     const summary = await this.resolveSummary(nodeOrigin, userId);
     if (summary === undefined) return undefined;
-    const keyring = await loadKeyring();
-    if (keyring === undefined) return undefined;
-    const entry = new keyring.Entry(
-      KEYRING_SERVICE,
-      accountKey(summary.nodeOrigin, summary.userId),
-    );
-    const refreshToken = entry.getPassword();
+    const keyring = await this.resolveKeyring();
+    if (keyring === undefined) {
+      throw new CredentialStoreBackendError('read', 'No OS keyring is available on this system.');
+    }
+    let refreshToken: string | null;
+    try {
+      const entry = new keyring.Entry(
+        KEYRING_SERVICE,
+        accountKey(summary.nodeOrigin, summary.userId),
+      );
+      refreshToken = entry.getPassword();
+    } catch (error) {
+      throw new CredentialStoreBackendError('read', error);
+    }
     if (refreshToken === null) return undefined;
     return { ...summary, refreshToken };
   }
 
   async set(credential: StoredCredential): Promise<void> {
-    const keyring = await loadKeyring();
+    const keyring = await this.resolveKeyring();
     if (keyring === undefined) {
-      throw new Error('No OS keyring is available on this system.');
+      throw new CredentialStoreBackendError('write', 'No OS keyring is available on this system.');
     }
-    const entry = new keyring.Entry(
-      KEYRING_SERVICE,
-      accountKey(credential.nodeOrigin, credential.userId),
-    );
-    entry.setPassword(credential.refreshToken);
+    try {
+      const entry = new keyring.Entry(
+        KEYRING_SERVICE,
+        accountKey(credential.nodeOrigin, credential.userId),
+      );
+      entry.setPassword(credential.refreshToken);
+    } catch (error) {
+      throw new CredentialStoreBackendError('write', error);
+    }
 
     const accounts = await readAccountsIndex(this.indexPath);
     const summary = toSummary(credential);
@@ -292,10 +419,14 @@ export class KeyringCredentialStore implements CredentialStore {
   }
 
   async delete(nodeOrigin: string, userId: string): Promise<void> {
-    const keyring = await loadKeyring();
+    const keyring = await this.resolveKeyring();
     if (keyring !== undefined) {
-      const entry = new keyring.Entry(KEYRING_SERVICE, accountKey(nodeOrigin, userId));
-      entry.deletePassword();
+      try {
+        const entry = new keyring.Entry(KEYRING_SERVICE, accountKey(nodeOrigin, userId));
+        entry.deletePassword();
+      } catch (error) {
+        throw new CredentialStoreBackendError('delete', error);
+      }
     }
     const accounts = await readAccountsIndex(this.indexPath);
     const key = accountKey(nodeOrigin, userId);
@@ -316,24 +447,39 @@ export class KeyringCredentialStore implements CredentialStore {
 
 export interface CreateCredentialStoreOptions {
   allowInsecureFile: boolean;
-  warn?: (message: string) => void;
+  warn?: ((message: string) => void) | undefined;
+  /** Environment used to resolve `XDG_CONFIG_HOME` / `HOME` when paths are not overridden. */
+  env?: NodeJS.ProcessEnv | undefined;
+  /** Overridable for tests so unit tests never touch the host OS keyring. */
+  probeKeyring?: (() => Promise<boolean>) | undefined;
+  /** Overridable path for the insecure file store (tests). */
+  filePath?: string | undefined;
 }
 
 /**
- * Picks a backend the way spec §37 requires: OS keyring first; only the
- * explicitly-acknowledged plaintext file if the caller opted in; otherwise an
- * in-memory store that never touches disk (nothing is persisted by default
- * when secure storage is unavailable).
+ * Picks a backend the way spec §37 requires:
+ * - When `allowInsecureFile` is explicitly true (`--allow-insecure-credential-file` /
+ *   `PATCHES_ALLOW_INSECURE_CREDENTIAL_FILE=1`), use `FileCredentialStore` directly
+ *   without probing or loading `@napi-rs/keyring`, guaranteeing isolated/disposable runs
+ *   never touch the host OS keyring.
+ * - Otherwise prefer the OS keyring first, falling back only to `MemoryCredentialStore`
+ *   (never silently downgrading to a plaintext file).
  */
 export async function createDefaultCredentialStore(
   options: CreateCredentialStoreOptions,
 ): Promise<CredentialStore> {
-  if (await isKeyringAvailable()) return new KeyringCredentialStore();
-
   const warn = options.warn ?? ((message: string) => process.stderr.write(`${message}\n`));
   if (options.allowInsecureFile) {
-    return new FileCredentialStore({ allowInsecure: true, warn });
+    return new FileCredentialStore({
+      allowInsecure: true,
+      path: options.filePath ?? credentialsFilePath(options.env),
+      warn,
+    });
   }
+
+  const available =
+    options.probeKeyring !== undefined ? await options.probeKeyring() : await isKeyringAvailable();
+  if (available) return new KeyringCredentialStore({ env: options.env });
 
   warn(
     'patches: no OS keyring is available and --allow-insecure-credential-file was not given — ' +

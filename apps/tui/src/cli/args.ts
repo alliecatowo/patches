@@ -98,6 +98,15 @@ export interface ParsedArgs {
   error?: string;
 }
 
+/** Opt-in flag for plaintext credential storage (spec §37). */
+export const ALLOW_INSECURE_CREDENTIAL_FILE_FLAG = '--allow-insecure-credential-file';
+
+/** Removes shared auth flags handled by `openCredentialStore` so subcommand parsers
+ * accept them uniformly regardless of argument ordering. */
+export function stripSharedAuthFlags(rest: readonly string[]): string[] {
+  return rest.filter((argument) => argument !== ALLOW_INSECURE_CREDENTIAL_FILE_FLAG);
+}
+
 /**
  * The flagship node (spec §162: Patches is node software; patches.social is the reference
  * node). TLS on 443 — no `--insecure` needed. Local development passes
@@ -214,6 +223,11 @@ export function parseArgs(argv: readonly string[], env: ParseEnvironment = {}): 
         break;
       case '--no-upgrade-check':
         result.noUpgradeCheck = true;
+        break;
+      case ALLOW_INSECURE_CREDENTIAL_FILE_FLAG:
+        // Forwarded in `rest` so subcommands' `openCredentialStore(io, env, rest)`
+        // sees it even when passed before the subcommand word.
+        result.rest.push(argument);
         break;
       case '--theme': {
         const value = argv[index + 1];

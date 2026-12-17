@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { Code } from '@connectrpc/connect';
 
+import type { PatchesApi } from '../api/client.js';
+import { grpcStatusCode } from '../api/errors.js';
 import { PASSWORD_AUTH_MODE } from '../api/wire/enums.js';
 
 import { SessionManager } from '../auth/session.js';
@@ -8,6 +11,7 @@ import {
   openCredentialStore,
   reportAuthError,
   resolveSshIdentity,
+  stripSharedAuthFlags,
 } from './auth-shared.js';
 import type { CliIo } from './io.js';
 
@@ -39,9 +43,10 @@ Options:
 `;
 
 export function parseRegisterFlags(rest: readonly string[]): RegisterFlags | { error: string } {
+  const args = stripSharedAuthFlags(rest);
   const flags: RegisterFlags = { passwordStdin: false, help: false };
-  for (let index = 0; index < rest.length; index += 1) {
-    const argument = rest[index];
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
     switch (argument) {
       case '-h':
       case '--help':
@@ -55,7 +60,7 @@ export function parseRegisterFlags(rest: readonly string[]): RegisterFlags | { e
       case '--display-name':
       case '--invite':
       case '--ssh-key': {
-        const value = rest[index + 1];
+        const value = args[index + 1];
         if (value === undefined) return { error: `${argument} needs a value.` };
         index += 1;
         if (argument === '--email') flags.email = value;
@@ -77,6 +82,8 @@ export interface RegisterDeps {
   env: NodeJS.ProcessEnv;
   target: string;
   insecure: boolean;
+  /** Test seam for injecting a fake API client while keeping real credential-store behavior. */
+  createApi?: ((target: string, insecure: boolean) => PatchesApi) | undefined;
 }
 
 export async function runRegister(rest: readonly string[], deps: RegisterDeps): Promise<number> {
@@ -92,18 +99,19 @@ export async function runRegister(rest: readonly string[], deps: RegisterDeps): 
   }
 
   const canPrompt = io.isTTY;
-  const api = createApi(target, insecure);
+  const api = (deps.createApi ?? createApi)(target, insecure);
   try {
     // P15-002: hide the password prompt entirely — not merely skip validating it — when this
-    // node has opted out of the PASSWORD credential type. A failure here (unreachable node)
-    // falls back to the pre-P15-002 default of prompting for a password, same tolerance
-    // `getNodePolicy` below already has: the `register()` call itself surfaces a real error.
+    // node has opted out of the PASSWORD credential type. Tolerate only UNIMPLEMENTED from an
+    // older node; connection/TLS failures fail fast before prompting for every interactive field.
     let passwordAuthOff = false;
     try {
       const { passwordAuth } = await api.getAuthPolicy();
       passwordAuthOff = passwordAuth === PASSWORD_AUTH_MODE.OFF;
-    } catch {
-      // See comment above.
+    } catch (error) {
+      if (grpcStatusCode(error) !== Code.Unimplemented) {
+        throw error;
+      }
     }
 
     const email = parsed.email ?? (canPrompt ? await io.prompt('email (optional): ') : '');

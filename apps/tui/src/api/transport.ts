@@ -15,6 +15,18 @@ export interface GrpcTransportOptions {
 }
 
 /**
+ * Strips an accidental leading `http://`/`https://` scheme and trailing `/`
+ * from a user-supplied `--server` target while keeping the caller's explicit
+ * `insecure` flag authoritative for choosing h2c (`http`) vs TLS (`https`).
+ */
+export function normalizeGrpcTarget(target: string): string {
+  return target
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+}
+
+/**
  * Builds the Connect gRPC transport (ADR 0023 slice 1, P10-007) from the TUI's existing
  * `{ target, insecure }` options: `insecure` selects `http://<target>` (h2c — plaintext
  * HTTP/2, no TLS handshake); otherwise `https://<target>` (TLS). Both paths are exercised
@@ -31,5 +43,6 @@ export interface GrpcTransportOptions {
  */
 export function createGrpcTransport(options: GrpcTransportOptions): Transport {
   const scheme = options.insecure ? 'http' : 'https';
-  return createNodeGrpcTransport({ baseUrl: `${scheme}://${options.target}` });
+  const host = normalizeGrpcTarget(options.target);
+  return createNodeGrpcTransport({ baseUrl: `${scheme}://${host}` });
 }

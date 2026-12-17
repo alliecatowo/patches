@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +15,10 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'patches-atomic-'));
 });
 afterEach(async () => {
+  await chmod(dir, 0o700).catch(() => undefined);
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    await chmod(join(dir, name), 0o600).catch(() => undefined);
+  }
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -55,6 +59,17 @@ describe('writeFileAtomic', () => {
 
   it('readJsonOr returns the fallback for a missing file', async () => {
     await expect(readJsonOr(join(dir, 'nope.json'), 7)).resolves.toBe(7);
+  });
+
+  it('readJsonOr rethrows EACCES without quarantining when rethrowPermissionErrors is true', async () => {
+    const path = join(dir, 'locked.json');
+    await writeFile(path, '{"ok":true}');
+    await chmod(path, 0o000);
+
+    await expect(readJsonOr(path, null, { rethrowPermissionErrors: true })).rejects.toMatchObject({
+      code: 'EACCES',
+    });
+    expect(await readdir(dir)).toEqual(['locked.json']);
   });
 });
 

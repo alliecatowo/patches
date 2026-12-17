@@ -18,7 +18,7 @@ import { getProtoFiles, PROTO_LOADER_OPTIONS } from '@patches/proto';
 import { SystemService } from '@patches/proto/es';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 
-import { createGrpcTransport } from '../src/api/transport.js';
+import { createGrpcTransport, normalizeGrpcTarget } from '../src/api/transport.js';
 
 /**
  * `PingRequest`/`PingResponse` as decoded by `@grpc/proto-loader` with
@@ -116,6 +116,23 @@ describe('createGrpcTransport', () => {
     const response = await client.ping({ nonce: 'h2c-nonce' });
 
     expect(response.nonce).toBe('h2c-nonce');
+  });
+
+  it('strips accidental http:// or https:// scheme and trailing slashes while preserving explicit insecure flag', async () => {
+    expect(normalizeGrpcTarget('http://127.0.0.1:50051/')).toBe('127.0.0.1:50051');
+    expect(normalizeGrpcTarget('https://patches.social:443///')).toBe('patches.social:443');
+    expect(normalizeGrpcTarget('HTTP://[::1]:50051/')).toBe('[::1]:50051');
+
+    const { server, port } = await startSystemServer(ServerCredentials.createInsecure());
+    servers.push(server);
+
+    const transport = createGrpcTransport({
+      target: `http://localhost:${port}/`,
+      insecure: true,
+    });
+    const client = createClient(SystemService, transport);
+    const response = await client.ping({ nonce: 'scheme-stripped' });
+    expect(response.nonce).toBe('scheme-stripped');
   });
 
   describe('over TLS', () => {

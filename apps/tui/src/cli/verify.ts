@@ -1,3 +1,4 @@
+import { stripSharedAuthFlags } from './args.js';
 import { createApi, openCredentialStore, reportAuthError } from './auth-shared.js';
 import { SessionManager } from '../auth/session.js';
 import type { CliIo } from './io.js';
@@ -30,7 +31,7 @@ export interface VerifyDeps {
 /** `patches verify <code>` / `patches verify --resend` (A-028). */
 export async function runVerify(rest: readonly string[], deps: VerifyDeps): Promise<number> {
   const { io, target, insecure } = deps;
-  const [first] = rest;
+  const [first] = stripSharedAuthFlags(rest);
 
   if (first === '-h' || first === '--help') {
     io.stdout(USAGE);
@@ -64,13 +65,17 @@ export async function runVerify(rest: readonly string[], deps: VerifyDeps): Prom
 
 async function runResend(rest: readonly string[], deps: VerifyDeps): Promise<number> {
   const { io, env, target, insecure } = deps;
-  const store = await openCredentialStore(io, env, rest);
   const api = createApi(target, insecure);
   try {
+    const store = await openCredentialStore(io, env, rest);
     const manager = new SessionManager({ api, store, nodeOrigin: target });
-    const session = await manager.restore();
-    if (session === undefined) {
+    const outcome = await manager.restoreDetailed();
+    if (outcome.status === 'signed_out') {
       io.stderr(`Not signed in on ${target}. Run \`patches login\`.\n`);
+      return 1;
+    }
+    if (outcome.status === 'storage_error' || outcome.status === 'service_error') {
+      reportAuthError(io, outcome.error, target);
       return 1;
     }
     const accessToken = await manager.ensureAccessToken();

@@ -199,6 +199,78 @@ describe('describeGrpcError accepts a ConnectError (ADR 0023 slice 2)', () => {
   });
 });
 
+describe('describeGrpcError loopback TLS handshake mismatch diagnostics', () => {
+  it('explains TLS mismatch against loopback targets and suggests --insecure without OpenSSL hex dumps', () => {
+    const rawSslError = Object.assign(
+      new Error(
+        'write EPROTO 40F7E2A301000000:error:0A00010B:SSL routines:ssl3_get_record:wrong version number',
+      ),
+      { code: 'ERR_SSL_WRONG_VERSION_NUMBER' },
+    );
+    const wrapped = {
+      name: 'ConnectError',
+      code: Code.Unknown,
+      rawMessage: rawSslError.message,
+      message: `[unknown] ${rawSslError.message}`,
+      cause: rawSslError,
+    };
+
+    for (const target of [
+      '127.0.0.1:50051',
+      'localhost:50051',
+      '[::1]:50051',
+      'http://127.0.0.1:50051/',
+    ]) {
+      const friendly = describeGrpcError(wrapped, target);
+      expect(friendly.title).toContain(target);
+      expect(friendly.title).toMatch(/TLS handshake failed/i);
+      expect(friendly.hint).toContain('--insecure');
+      expect(friendly.title).not.toContain('40F7E2A301000000');
+      expect(friendly.hint).not.toContain('40F7E2A301000000');
+      expect(friendly.hint).not.toContain('ssl3_get_record');
+      expect(friendly.retryable).toBe(true);
+    }
+  });
+
+  it('does not suggest --insecure for non-loopback targets', () => {
+    const remoteSsl = Object.assign(new Error('write EPROTO wrong version number'), {
+      code: 'ERR_SSL_WRONG_VERSION_NUMBER',
+    });
+    const friendly = describeGrpcError(remoteSsl, 'patches.social:443');
+    expect(friendly.hint).not.toContain('--insecure');
+  });
+
+  it('triggers the loopback --insecure diagnostic for Code.Internal TLS handshake failures', () => {
+    const internalSsl = {
+      name: 'ConnectError',
+      code: Code.Internal,
+      rawMessage: 'write EPROTO wrong version number',
+      message: '[internal] write EPROTO wrong version number',
+    };
+    const friendly = describeGrpcError(internalSsl, '127.0.0.1:50051');
+    expect(friendly.title).toMatch(/TLS handshake failed/i);
+    expect(friendly.hint).toContain('--insecure');
+    expect(friendly.code).toBe(Code.Internal);
+  });
+
+  it('does not trigger the TLS --insecure diagnostic for non-TLS or application-level loopback errors', () => {
+    const refused = describeGrpcError(
+      connectError(Code.Unavailable, 'connect ECONNREFUSED 127.0.0.1:50051'),
+      '127.0.0.1:50051',
+    );
+    expect(refused.title).toContain("Can't reach");
+    expect(refused.hint).not.toContain('--insecure');
+
+    const invalidArg = describeGrpcError(
+      connectError(Code.InvalidArgument, 'wrong version number supplied by user'),
+      '127.0.0.1:50051',
+    );
+    expect(invalidArg.title).toBe('wrong version number supplied by user');
+    expect(invalidArg.hint).not.toContain('--insecure');
+    expect(invalidArg.code).toBe(Code.InvalidArgument);
+  });
+});
+
 describe('describeGrpcError never uses forbidden DM copy (spec §183.1)', () => {
   it('does not describe v0 DMs as encrypted, secure, or private', () => {
     for (const code of [

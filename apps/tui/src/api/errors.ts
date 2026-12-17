@@ -157,6 +157,59 @@ export interface DescribeGrpcErrorOptions {
   context?: 'credentials' | undefined;
 }
 
+function extractTargetHost(target: string): string {
+  const normalized = target
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '');
+  if (normalized.startsWith('[')) {
+    const endBracket = normalized.indexOf(']');
+    return (endBracket === -1 ? normalized : normalized.slice(1, endBracket)).toLowerCase();
+  }
+  const colonIndex = normalized.lastIndexOf(':');
+  return (colonIndex === -1 ? normalized : normalized.slice(0, colonIndex)).toLowerCase();
+}
+
+function isLoopbackTarget(target: string): boolean {
+  const host = extractTargetHost(target);
+  return host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+const TLS_MISMATCH_PATTERN =
+  /wrong version number|packet length too long|\bEPROTO\b|ERR_SSL_|ERR_TLS_|ssl3_get_record|http request was sent to https port/i;
+
+function isTlsHandshakeMismatch(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === 'string') {
+      if (TLS_MISMATCH_PATTERN.test(current)) return true;
+      break;
+    }
+    if (typeof current !== 'object') break;
+    const candidate = current as {
+      code?: unknown;
+      rawMessage?: unknown;
+      details?: unknown;
+      message?: unknown;
+      reason?: unknown;
+      cause?: unknown;
+    };
+    for (const field of [
+      candidate.code,
+      candidate.rawMessage,
+      candidate.details,
+      candidate.message,
+      candidate.reason,
+    ]) {
+      if (typeof field === 'string' && TLS_MISMATCH_PATTERN.test(field)) {
+        return true;
+      }
+    }
+    current = candidate.cause;
+  }
+  return false;
+}
+
 /**
  * Turn any thrown value into a message worth showing to a human.
  *
@@ -168,7 +221,20 @@ export function describeGrpcError(
   target: string,
   options?: DescribeGrpcErrorOptions,
 ): FriendlyError {
-  const described = describeError(toConnectError(error), {
+  const connectError = toConnectError(error);
+  const isTransportLevelCode =
+    connectError.code === Code.Unknown ||
+    connectError.code === Code.Internal ||
+    connectError.code === Code.Unavailable;
+  if (isTransportLevelCode && isLoopbackTarget(target) && isTlsHandshakeMismatch(error)) {
+    return {
+      title: `TLS handshake failed talking to local server ${target}.`,
+      hint: 'Local servers usually run without TLS — retry with --insecure (or PATCHES_INSECURE=1).',
+      retryable: true,
+      code: connectError.code,
+    };
+  }
+  const described = describeError(connectError, {
     context: options?.context,
     target,
     copy: TUI_COPY,

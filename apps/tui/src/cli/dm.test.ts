@@ -128,4 +128,17 @@ describe('runDm', () => {
     expect(await runDm(['requests'], deps(api, output))).toBe(1);
     expect(output.err.join('')).toContain('Unknown dm subcommand');
   });
+
+  it('accepts --allow-insecure-credential-file before or after dm list', async () => {
+    const api = fakeApi();
+    const output = io();
+
+    expect(
+      await runDm(['--allow-insecure-credential-file', 'list', '--limit', '5'], deps(api, output)),
+    ).toBe(0);
+    expect(
+      await runDm(['list', '--limit', '5', '--allow-insecure-credential-file'], deps(api, output)),
+    ).toBe(0);
+    expect(api.listConversations).toHaveBeenCalledTimes(2);
+  });
 });
