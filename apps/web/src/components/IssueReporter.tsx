@@ -207,7 +207,7 @@ function IssueReportModal({ onClose }: { onClose: () => void }): JSX.Element {
             </p>
           ) : null}
         </div>
-        <div role="alert" className={styles.failure}>
+        <div aria-live="assertive" className={styles.failure}>
           {state === 'error' ? (
             <p>The report couldn’t download. Your description is still here. Try again.</p>
           ) : null}

@@ -121,14 +121,14 @@ describe('IssueReporter', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Download report' }));
 
-    expect(screen.getByRole('alert')).toHaveTextContent('The report couldn’t download.');
+    expect(screen.getByText(/The report couldn’t download/)).toBeInTheDocument();
     expect(screen.getByLabelText(/What happened/)).toHaveValue('composer ate my draft');
 
     createObjectURL.mockRestore();
     const clicks = stubDownload();
     fireEvent.click(screen.getByRole('button', { name: 'Download report' }));
     expect(screen.getByRole('status')).toHaveTextContent('Look for patches-report.json');
-    expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+    expect(screen.queryByText(/The report couldn’t download/)).not.toBeInTheDocument();
     expect(clicks.count).toBe(1);
   });
 
