@@ -46,7 +46,7 @@ export interface InboundMessageVaultAccess {
   putOpaqueRecord(key: string, value: Uint8Array): Promise<void>;
 }
 
-function recordKey(conversationId: string): string {
+export function inboundRecordKey(conversationId: string): string {
   return `${INBOUND_MESSAGE_RECORD_PREFIX}${conversationId}`;
 }
 
@@ -75,7 +75,7 @@ export function inboundMessagesToRecords(rows: readonly InboxRow[]): InboundMess
   return records;
 }
 
-function encodeInboundMessages(records: readonly InboundMessageRecord[]): Uint8Array {
+export function encodeInboundMessages(records: readonly InboundMessageRecord[]): Uint8Array {
   const writer = new ByteWriter().u8(INBOUND_MESSAGE_RECORD_VERSION).u32(records.length);
   for (const record of records) {
     writer.string(record.id).string(record.senderLabel).string(record.body);
@@ -108,7 +108,7 @@ export async function loadInboundMessages(
   vault: InboundMessageVaultAccess,
   conversationId: string,
 ): Promise<readonly InboundMessageRecord[]> {
-  const bytes = await vault.getOpaqueRecord(recordKey(conversationId));
+  const bytes = await vault.getOpaqueRecord(inboundRecordKey(conversationId));
   if (bytes === undefined) return [];
   try {
     return decodeInboundMessages(bytes);
@@ -150,7 +150,7 @@ export async function recordInboundMessages(
   if (records.length === 0) return;
   const existing = await loadInboundMessages(vault, conversationId);
   await vault.putOpaqueRecord(
-    recordKey(conversationId),
+    inboundRecordKey(conversationId),
     encodeInboundMessages(mergeInboundMessages(existing, records)),
   );
 }

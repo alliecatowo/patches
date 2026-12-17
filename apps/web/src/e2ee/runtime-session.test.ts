@@ -787,9 +787,9 @@ function withPersistenceOrderSpy(vault: RatchetSessionVault): {
     getSession: (sessionId) => vault.getSession(sessionId),
     stageSend: (sessionId, next) => vault.stageSend(sessionId, next),
     confirmSend: (sessionId, successor) => vault.confirmSend(sessionId, successor),
-    applyUpdate: (sessionId, next) => {
+    applyUpdate: (sessionId, next, associated) => {
       order.push(`applyUpdate:${sessionId}`);
-      return vault.applyUpdate(sessionId, next);
+      return vault.applyUpdate(sessionId, next, associated);
     },
     deleteSession: (sessionId) => vault.deleteSession(sessionId),
     getOpaqueRecord: (key) => vault.getOpaqueRecord(key),

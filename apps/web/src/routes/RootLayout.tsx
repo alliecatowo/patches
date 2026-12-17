@@ -38,11 +38,12 @@ const LandingRoute = lazy(() =>
   import('./LandingRoute.js').then((module) => ({ default: module.LandingRoute })),
 );
 
-/** Self-hosted nodes that want the public timeline at `/` for signed-out visitors can build with
- * `VITE_PATCHES_LANDING=off` (docs/operations/web.md). */
-/** The sandbox setup screen pulls in the E2EE runtime, so only a fresh sandbox loads it. */
+const BackgroundMailbox = lazy(() => import('../e2ee/BackgroundMailbox.js'));
+
+/** Only a fresh sandbox needs the setup screen. */
 const DemoSetupGate = lazy(() => import('../components/DemoSetupGate.js'));
 
+/** Self-hosted nodes can show the public timeline at root with VITE_PATCHES_LANDING=off. */
 const LANDING_ENABLED = (import.meta.env['VITE_PATCHES_LANDING'] as string | undefined) !== 'off';
 
 function hasOpenCustomModal(): boolean {
@@ -55,6 +56,22 @@ function hasOpenCustomModal(): boolean {
  * with no network round trip.
  */
 export function RootLayout(): JSX.Element {
+  const session = useSession();
+  const [hasSignedIn, setHasSignedIn] = useState(session !== null);
+  if (!hasSignedIn && session !== null) setHasSignedIn(true);
+  return (
+    <>
+      {hasSignedIn ? (
+        <Suspense fallback={null}>
+          <BackgroundMailbox />
+        </Suspense>
+      ) : null}
+      <RootContent />
+    </>
+  );
+}
+
+function RootContent(): JSX.Element {
   const session = useSession();
   const { pathname } = useLocation();
   const navigate = useNavigate();

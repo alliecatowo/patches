@@ -1,4 +1,4 @@
-import { type Interceptor } from '@connectrpc/connect';
+import { Code, ConnectError, type Interceptor } from '@connectrpc/connect';
 import { createConnectTransport } from '@patches/client/connect';
 import { createPatchesApi, isDefinitiveAuthFailure, SessionManager } from '@patches/client';
 import { AuthService, type Session } from '@patches/proto/es';
@@ -8,7 +8,7 @@ import { ACTIVE_API_BASE, DEMO_ACTIVE, clearDemoLocalState } from '../demo/demo-
 import { getAccount, removeAccount as removeSavedAccount, saveAccount } from './accounts.js';
 import { LocalStorageCredentialStore } from './credentialStore.js';
 import { queryClient } from '../lib/query-client.js';
-import { clearActorSession, setActorSession } from './session.js';
+import { clearActorSession, getActorSession, setActorSession } from './session.js';
 
 /**
  * Connect protocol base URL. Dev proxies `/api` to the live node (vite.config.ts)
@@ -161,6 +161,24 @@ const ANONYMOUS_AUTH_METHODS: ReadonlySet<string> = new Set([
   'RecoveryLogin',
 ]);
 
+/** The server authenticates the JWT; this checks that the selected bearer fits the runtime. */
+function tokenMatchesActor(token: string, actorId: string): boolean {
+  const payload = token.split('.')[1];
+  if (payload === undefined) return false;
+  try {
+    const decoded: unknown = JSON.parse(atob(payload.replaceAll('-', '+').replaceAll('_', '/')));
+    return (
+      typeof decoded === 'object' &&
+      decoded !== null &&
+      'actor_id' in decoded &&
+      decoded.actor_id === actorId
+    );
+  } catch {
+    // A missing or malformed claim cannot safely authorize an actor-bound dispatch.
+    return false;
+  }
+}
+
 /**
  * Attaches `authorization: Bearer <token>` to every call when signed in, and retries
  * once (via `sessionManager.withSession`'s single-flight refresh) on a
@@ -172,42 +190,57 @@ const ANONYMOUS_AUTH_METHODS: ReadonlySet<string> = new Set([
  * `BeginOidcLogin`, etc.) requires exactly the same bearer token every other service's
  * RPCs do.
  */
-const authInterceptor: Interceptor = (next) => async (req) => {
-  if (
-    req.service.typeName === AuthService.typeName &&
-    ANONYMOUS_AUTH_METHODS.has(req.method.name)
-  ) {
-    return next(req);
-  }
-  const token = await sessionManager.getAccessToken();
-  if (token === undefined) return next(req);
-  try {
-    return await sessionManager.withSession((accessToken) => {
-      req.header.set('authorization', `Bearer ${accessToken}`);
+const authInterceptor =
+  (expectedActorId?: string): Interceptor =>
+  (next) =>
+  async (req) => {
+    if (
+      req.service.typeName === AuthService.typeName &&
+      ANONYMOUS_AUTH_METHODS.has(req.method.name)
+    ) {
       return next(req);
-    });
-  } catch (error) {
-    // `withSession` clears the stored tokens only when the refresh itself was definitively
-    // rejected (dead refresh token). Mirror that into the UI: drop the cached actor and
-    // send the user to sign-in, otherwise the app keeps looking signed in while every
-    // request goes out anonymous. A transient refresh failure (timeout, 502/503 on a Fly
-    // cold start) keeps the tokens, so it falls through untouched.
-    //
-    // Deliberately keyed off "are the tokens gone?" rather than "was the error
-    // Unauthenticated?": RPCs like ChangePassword answer a wrong *argument* with
-    // Unauthenticated even though the session is fine, and that must not sign anyone out.
-    if (isDefinitiveAuthFailure(error) && (await sessionManager.getAccessToken()) === undefined) {
-      clearActorSession();
-      notifySessionExpired();
     }
-    throw error;
-  }
-};
+    const token = await sessionManager.getAccessToken();
+    const checkActor = (accessToken: string | undefined): void => {
+      if (
+        expectedActorId !== undefined &&
+        (getActorSession()?.actor.id !== expectedActorId ||
+          accessToken === undefined ||
+          !tokenMatchesActor(accessToken, expectedActorId))
+      ) {
+        throw new ConnectError('The messaging account changed.', Code.Canceled);
+      }
+    };
+    checkActor(token);
+    if (token === undefined) return next(req);
+    try {
+      return await sessionManager.withSession((accessToken) => {
+        checkActor(accessToken);
+        req.header.set('authorization', `Bearer ${accessToken}`);
+        return next(req);
+      });
+    } catch (error) {
+      // `withSession` clears the stored tokens only when the refresh itself was definitively
+      // rejected (dead refresh token). Mirror that into the UI: drop the cached actor and
+      // send the user to sign-in, otherwise the app keeps looking signed in while every
+      // request goes out anonymous. A transient refresh failure (timeout, 502/503 on a Fly
+      // cold start) keeps the tokens, so it falls through untouched.
+      //
+      // Deliberately keyed off "are the tokens gone?" rather than "was the error
+      // Unauthenticated?": RPCs like ChangePassword answer a wrong *argument* with
+      // Unauthenticated even though the session is fine, and that must not sign anyone out.
+      if (isDefinitiveAuthFailure(error) && (await sessionManager.getAccessToken()) === undefined) {
+        clearActorSession();
+        notifySessionExpired();
+      }
+      throw error;
+    }
+  };
 
 const transport = createConnectTransport({
   baseUrl: BASE_URL,
   useBinaryFormat: false,
-  interceptors: [authInterceptor],
+  interceptors: [authInterceptor()],
 });
 
 /**
@@ -221,3 +254,21 @@ export const api = createPatchesApi({
   clientVersion: CLIENT_VERSION,
   credentialStore,
 });
+
+/** E2EE runtime calls keep the actor that owns their vault across credential switches. */
+export function createActorE2eeApi(
+  actorId: string,
+): Pick<ReturnType<typeof createPatchesApi>, 'e2ee'> {
+  const actorTransport = createConnectTransport({
+    baseUrl: BASE_URL,
+    useBinaryFormat: false,
+    interceptors: [authInterceptor(actorId)],
+  });
+  return {
+    e2ee: createPatchesApi({
+      transport: actorTransport,
+      clientName: CLIENT_NAME,
+      clientVersion: CLIENT_VERSION,
+    }).e2ee,
+  };
+}

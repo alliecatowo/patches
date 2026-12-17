@@ -28,19 +28,15 @@
  */
 import { useSyncExternalStore } from 'react';
 
-import { api } from '../api/client.js';
+import { api, createActorE2eeApi } from '../api/client.js';
+import { getActorSession } from '../api/session.js';
 import { connectCodeName } from '../lib/connect-error.js';
 import { logger } from '../lib/log.js';
 
 import type { InboxMessageRow, InboxRow } from './runtime.js';
 import { E2eeNotEnrolledError } from './runtime.js';
-import {
-  inboundMessageRow,
-  inboundMessagesToRecords,
-  loadInboundMessages,
-  recordInboundMessages,
-} from './inbound-messages.js';
-import { clearUnread, loadUnread, setUnread } from './conversation-unread.js';
+import { inboundMessageRow, loadInboundMessages } from './inbound-messages.js';
+import { clearUnread, loadUnread } from './conversation-unread.js';
 import {
   loadOwnMessages,
   mergeOwnMessages,
@@ -149,6 +145,7 @@ type Listener = () => void;
 class WebE2eeManager {
   private status: WebE2eeStatus = { kind: 'signed-out' };
   private readonly listeners = new Set<Listener>();
+  private readonly unreadListeners = new Set<Listener>();
   private vault: RatchetSessionVault | undefined;
   private identity: LocalDeviceIdentity | undefined;
   private runtime: E2eeSessionRuntime | undefined;
@@ -178,6 +175,7 @@ class WebE2eeManager {
     | { readonly actorId: string; readonly granted: Promise<boolean>; release: () => void }
     | undefined;
   private readonly api: E2eeApiSurface;
+  private readonly injectedApi: E2eeApiSurface | undefined;
   private readonly nowMs: (() => number) | undefined;
   /**
    * Peer-identity events from the transports (C2's verification surface): `first-seen`
@@ -196,6 +194,7 @@ class WebE2eeManager {
 
   constructor(options: WebE2eeManagerOptions = {}) {
     this.api = options.api ?? api;
+    this.injectedApi = options.api;
     this.nowMs = options.nowMs;
   }
 
@@ -452,7 +451,7 @@ class WebE2eeManager {
 
   private bind(vault: RatchetSessionVault, identity: LocalDeviceIdentity): void {
     const transports = createWebE2eeTransports({
-      api: this.api,
+      api: this.injectedApi ?? createActorE2eeApi(identity.actorId),
       identity,
       pinVault: vault,
       onPeerIdentityEvent: (event) => this.noteIdentityEvent(event),
@@ -575,73 +574,111 @@ class WebE2eeManager {
     }
   }
 
-  /**
-   * Drains this device's mailbox for one conversation and returns everything drained for it
-   * so far in this session.
-   *
-   * A drain acknowledges each envelope as soon as its receive state commits (ADR 0020 §4),
-   * so the node will never redeliver it — the rows a drain returns are the only copy. The
-   * received `message` rows are therefore durably stored in the vault as they drain
-   * (`inbound-messages.ts`, issue #352), so a caller that throws away a result (an in-flight
-   * poll whose component unmounted, or one of React's deliberately double-invoked effects)
-   * loses nothing: the next poll re-reads them from the vault and the caller dedupes by row
-   * id. That persistence is also what makes the received half of a thread survive a reload.
-   *
-   * A small in-memory cache keeps only the session-scoped non-message rows
-   * (quarantine/undisplayable) so a vanished caller loses nothing even for those; it is
-   * cleared with the account in `release()`. Durable history lives in the vault, not here.
-   *
-   * Unread (#383): when `reading` is false (a drain for a conversation the user is not
-   * looking at right now), the count of newly drained received messages is added to the
-   * conversation's durable unread store, so "messages received since I last looked"
-   * survives a reload. The open thread drains with `reading` true — those messages are
-   * being read live and are not counted. The default keeps the historic call sites (which
-   * only ever drain the open thread) behaving as "reading".
-   *
-   * Queued behind `enqueue` so two concurrent drains (two effect runs racing) cannot
-   * interleave over one mailbox and split a conversation's messages between two results.
-   */
+  subscribeUnread(listener: Listener): () => void {
+    this.unreadListeners.add(listener);
+    return () => {
+      this.unreadListeners.delete(listener);
+    };
+  }
+
+  private notifyUnread(): void {
+    for (const listener of this.unreadListeners) listener();
+  }
+
+  private rememberMailboxRow(conversationId: string, row: InboxRow): void {
+    if (row.kind === 'message') return;
+    const cached = this.drained.get(conversationId) ?? [];
+    cached.push(row);
+    this.drained.set(conversationId, cached);
+  }
+
+  /** Drain the account mailbox while leaving its open thread to its foreground reader. */
+  async pollBackground(
+    actorId: string,
+    activeConversation: () => string | undefined,
+    cancelled: () => boolean,
+  ): Promise<void> {
+    await this.enqueue(async () => {
+      const runtime = this.runtime;
+      const stopped = (): boolean =>
+        cancelled() ||
+        this.runtime !== runtime ||
+        this.actorId !== actorId ||
+        getActorSession()?.actor.id !== actorId;
+      if (runtime === undefined || stopped()) return;
+      const result = await runtime.pollMailbox({
+        stopped,
+        skip: (conversationId) => conversationId === activeConversation(),
+        onCommitted: () => {
+          if (!stopped()) this.notifyUnread();
+        },
+        onRow: (conversationId, row) => {
+          if (!stopped()) this.rememberMailboxRow(conversationId, row);
+        },
+      });
+      if (result.error !== undefined) throw new WebE2eeUnavailableError(result.error);
+    });
+  }
+
+  /** Returns readable local history even when fetching new messages fails. */
   async poll(
     conversationId: string,
-    opts?: { readonly reading?: boolean },
-  ): Promise<readonly InboxRow[]> {
+    actorId: string,
+    cancelled: () => boolean,
+  ): Promise<{
+    readonly rows: readonly InboxRow[];
+    readonly failed: boolean;
+    readonly confirmRead: (isCurrent: () => boolean) => Promise<void>;
+  }> {
     return this.enqueue(async () => {
       const runtime = this.requireRuntime();
       const vault = this.requireVault();
-      const result = await runtime.pollMailbox({ conversationId });
-      if (result.rows.length > 0) {
-        // Durable copy of what this device received: the drain has already acknowledged
-        // these envelopes, so persisting before they can be dropped is what stops a
-        // received message from disappearing (issue #352).
-        const inbound = inboundMessagesToRecords(result.rows);
-        if (inbound.length > 0) {
-          if (opts?.reading === false) {
-            // Messages drained for a conversation the viewer is not currently reading are
-            // unread on this device; the durable count is what survives a reload (#383).
-            const before = await loadInboundMessages(vault, conversationId);
-            const known = new Set(before.map((record) => record.id));
-            const fresh = inbound.filter((record) => !known.has(record.id)).length;
-            const prior = (await loadUnread(vault, conversationId)) ?? 0;
-            if (fresh > 0) await setUnread(vault, conversationId, prior + fresh);
-          }
-          await recordInboundMessages(vault, conversationId, inbound);
-        }
-        const nonMessage = result.rows.filter((row) => row.kind !== 'message');
-        if (nonMessage.length > 0) {
-          const drained = this.drained.get(conversationId) ?? [];
-          drained.push(...nonMessage);
-          this.drained.set(conversationId, drained);
-        }
+      const isBound = (): boolean =>
+        this.runtime === runtime &&
+        this.actorId === actorId &&
+        getActorSession()?.actor.id === actorId;
+      const stopped = (): boolean => cancelled() || !isBound();
+      if (stopped()) throw new E2eeNotEnrolledError();
+      let failed: boolean;
+      try {
+        const result = await runtime.pollMailbox({
+          conversationId,
+          stopped,
+          onCommitted: () => {
+            if (isBound()) this.notifyUnread();
+          },
+          onRow: (_, row) => {
+            if (isBound()) this.rememberMailboxRow(conversationId, row);
+          },
+        });
+        failed = result.error !== undefined;
+      } catch {
+        failed = true;
       }
-      // Reconstruct the thread from durable vault history: own messages first, then
-      // received messages in drain order, then any session-scoped non-message rows.
+      if (stopped()) throw new E2eeNotEnrolledError();
+
       const own = await loadOwnMessages(vault, conversationId);
-      const inboundRecords = await loadInboundMessages(vault, conversationId);
-      const merged = mergeOwnMessages(own, inboundRecords.map(inboundMessageRow));
+      const inbound = await loadInboundMessages(vault, conversationId);
+      if (stopped()) throw new E2eeNotEnrolledError();
+      const merged = mergeOwnMessages(own, inbound.map(inboundMessageRow));
       const cached = this.drained.get(conversationId) ?? [];
-      if (cached.length === 0) return merged;
       const seen = new Set(merged.map((row) => row.id));
-      return [...merged, ...cached.filter((row) => !seen.has(row.id))];
+      const watermark = inbound.at(-1)?.id;
+      return {
+        rows: [...merged, ...cached.filter((row) => !seen.has(row.id))],
+        failed,
+        confirmRead: (isCurrent) =>
+          this.enqueue(async () => {
+            if (!isCurrent() || !isBound()) return;
+            const latest = (await loadInboundMessages(vault, conversationId)).at(-1)?.id;
+            const unread = await loadUnread(vault, conversationId);
+            // A newer receive belongs to the next rendered snapshot. In the meantime
+            // retain the count, even when this snapshot included some of its messages.
+            if (latest !== watermark || unread === 0 || !isCurrent() || !isBound()) return;
+            await clearUnread(vault, conversationId);
+            this.notifyUnread();
+          }),
+      };
     });
   }
 
@@ -654,20 +691,6 @@ class WebE2eeManager {
     return this.enqueue(async () => {
       if (this.vault === undefined) throw new E2eeNotEnrolledError();
       return loadUnread(this.vault, conversationId);
-    });
-  }
-
-  /**
-   * Clears this device's durable unread for `conversationId` — the "marked read" side of
-   * issue #383. The `0` is written to the vault, so a locally-read conversation stays read
-   * across a reload even if the server's count lags; the caller is expected to issue the
-   * node's own `markConversationRead` RPC alongside, but a failed server call must never be
-   * mistaken for "still unread" here.
-   */
-  async clearLocalUnread(conversationId: string): Promise<void> {
-    await this.enqueue(async () => {
-      const vault = this.requireVault();
-      await clearUnread(vault, conversationId);
     });
   }
 
