@@ -47,6 +47,7 @@ jobs:
   plan:
     name: plan (affected-workspace scope)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       full-ci: ${{ steps.decide.outputs.full-ci }}
       turbo-filter: ${{ steps.decide.outputs.turbo-filter }}
@@ -90,6 +91,7 @@ jobs:
     name: quality (format, lint, typecheck)
     needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       # actions/checkout must run before a local composite action (`./...`) can be
       # resolved — it doesn't exist on the runner until the repo is checked out.
@@ -112,6 +114,7 @@ jobs:
   proto:
     name: proto (buf + generated code freshness)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # buf breaking needs `main`'s history available to diff against.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -148,6 +151,7 @@ jobs:
     name: build-test (build + unit tests)
     needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -229,6 +233,7 @@ jobs:
     # gets a real cache hit here instead of a second full cold rebuild.
     needs: build-test
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17-alpine
@@ -335,6 +340,7 @@ jobs:
   docker-build:
     name: docker-build (image builds, not pushed)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Plain `docker build` (BuildKit is the runner's default builder), no buildx/build-push
@@ -349,6 +355,7 @@ jobs:
   actionlint:
     name: actionlint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
@@ -366,6 +373,7 @@ jobs:
     if: always()
     needs: [plan, quality, proto, build-test, integration, docker-build, actionlint]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require all jobs to have succeeded
         run: |
