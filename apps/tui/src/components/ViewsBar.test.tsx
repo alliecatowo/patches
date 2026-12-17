@@ -12,15 +12,17 @@ const ESC = '\u001B';
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
 
 function setup() {
-  const create = vi.fn(async (_key: unknown, name: string, source: unknown) => ({
-    id: 'id1',
-    name,
-    source,
-  }));
+  const create = vi.fn((_key: unknown, name: string, source: unknown) =>
+    Promise.resolve({
+      id: 'id1',
+      name,
+      source,
+    }),
+  );
   const store = {
-    list: vi.fn(async () => []),
+    list: vi.fn(() => Promise.resolve([])),
     create,
-    remove: vi.fn(async () => undefined),
+    remove: vi.fn(() => Promise.resolve(undefined)),
   } as unknown as SavedViewsStore;
   const onActiveSourceChange = vi.fn();
   const utils = render(
