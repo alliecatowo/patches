@@ -36,7 +36,10 @@ import {
   type FakeE2eeNode,
 } from '../e2ee/test-support.js';
 import type { VaultFileHandle, VaultFileOperations } from '../e2ee/vault-file-operations.js';
-import { KeyringVaultKeyProvider } from '../e2ee/vault-key-providers.js';
+import {
+  GuardedFileVaultKeyProvider,
+  KeyringVaultKeyProvider,
+} from '../e2ee/vault-key-providers.js';
 import { FileVaultStore, MemoryVaultStore } from '../e2ee/vault-store.js';
 
 const CONVERSATION_ID = 'conv-332';
@@ -1075,6 +1078,258 @@ describe('vault-backed sender — durable receive and unread atomicity (issue #4
         fromLabel: `@${alice}`,
         entries: [{ senderLabel: `@${alice}`, body: 'archived synthetic note' }],
       },
+    ]);
+  });
+});
+
+function yieldTick(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+class YieldingVaultFs implements VaultFileOperations {
+  readonly base = new MemoryVaultFs();
+
+  async mkdir(path: string, _options: { recursive: true; mode: number }): Promise<unknown> {
+    await yieldTick();
+    return this.base.mkdir(path);
+  }
+  async openWriteExclusive(path: string, mode: number): Promise<VaultFileHandle> {
+    await yieldTick();
+    const handle = await this.base.openWriteExclusive(path, mode);
+    return {
+      async writeFile(data: Uint8Array): Promise<void> {
+        await yieldTick();
+        await handle.writeFile(data);
+      },
+      async sync(): Promise<void> {
+        await yieldTick();
+        await handle.sync();
+      },
+      async close(): Promise<void> {
+        await yieldTick();
+        await handle.close();
+      },
+    };
+  }
+  async readFile(path: string): Promise<Uint8Array> {
+    await yieldTick();
+    return this.base.readFile(path);
+  }
+  async rename(from: string, to: string): Promise<void> {
+    await yieldTick();
+    await this.base.rename(from, to);
+  }
+  async readdir(path: string): Promise<string[]> {
+    await yieldTick();
+    return this.base.readdir(path);
+  }
+  async rm(path: string, _options: { force: true }): Promise<void> {
+    await yieldTick();
+    await this.base.rm(path);
+  }
+  async chmod(path: string, mode: number): Promise<void> {
+    await yieldTick();
+    await this.base.chmod(path, mode);
+  }
+  async syncDirectory(_path: string): Promise<void> {
+    await yieldTick();
+    await this.base.syncDirectory();
+  }
+  isProcessAlive(pid: number): boolean {
+    return this.base.isProcessAlive(pid);
+  }
+}
+
+describe('vault-backed sender — concurrent DM open, poll, clear-unread, and send', () => {
+  it('handles concurrent clearConversationUnread, pollMailbox(reading), and send on FileVaultStore + GuardedFileVaultKeyProvider with async yields', async () => {
+    const node = createFakeE2eeNode();
+    const alice = 'alice-concurrent';
+    const bob = 'bob-concurrent';
+    const convId = 'conv-concurrent';
+    const aliceIdentity = await enrolledIdentity(node, alice);
+    const bobIdentity = await enrolledIdentity(node, bob);
+
+    const aliceVault = new TypedRatchetVault(new MemoryVaultStore());
+    const aliceSender = createVaultE2eeSender({
+      account: TEST_ACCOUNT,
+      allowInsecureKeyFile: false,
+      vault: aliceVault,
+      nowMs: now,
+      enrolled: {
+        identity: aliceIdentity,
+        transports: transportsFor(node, aliceIdentity, [alice, bob]),
+      },
+    });
+    await aliceSender.send(convId, 'first while away');
+
+    const bobFs = new YieldingVaultFs();
+    const bobVaultPath = '/vault/bob-concurrent.vault';
+    const bobKeyPath = '/vault/keys/bob-concurrent.key';
+    const openBob = () => {
+      const vault = new TypedRatchetVault(
+        new FileVaultStore({
+          provider: new GuardedFileVaultKeyProvider({
+            account: TEST_ACCOUNT,
+            allowInsecure: true,
+            path: bobKeyPath,
+            fileOperations: bobFs,
+            warn: () => undefined,
+          }),
+          account: TEST_ACCOUNT,
+          path: bobVaultPath,
+          fileOperations: bobFs,
+        }),
+      );
+      const sender = createVaultE2eeSender({
+        account: TEST_ACCOUNT,
+        allowInsecureKeyFile: true,
+        vault,
+        nowMs: now,
+        enrolled: {
+          identity: bobIdentity,
+          transports: transportsFor(node, bobIdentity, [alice, bob]),
+        },
+      });
+      return { vault, sender };
+    };
+
+    // Bob drains the first message in background (non-reading) so unread === 1.
+    const initial = openBob();
+    const bg = await initial.sender.pollMailbox(convId, { reading: false });
+    expect(bg.error).toBeUndefined();
+    expect(await initial.sender.conversationUnread(convId)).toBe(1);
+
+    // Alice sends a second message while Bob is about to open the thread and reply.
+    await aliceSender.send(convId, 'second on open');
+    aliceSender.close();
+    aliceVault.close();
+
+    // Live PTY race: opening the thread fires clearConversationUnread + pollMailbox(reading)
+    // concurrently, and a user send can overlap on the same sender/vault/key-file.
+    const [cleared, polled, sentRow] = await Promise.all([
+      initial.sender.clearConversationUnread(convId),
+      initial.sender.pollMailbox(convId, { reading: true }),
+      initial.sender.send(convId, 'reply from bob'),
+    ]);
+    expect(cleared).toBeUndefined();
+    expect(polled.error).toBeUndefined();
+    expect(sentRow).toMatchObject({
+      kind: 'message',
+      body: 'reply from bob',
+      sentByViewer: true,
+    });
+
+    initial.sender.close();
+    initial.vault.close();
+    await yieldTick();
+
+    // Zero orphaned .tmp files anywhere in the vault or key directory.
+    expect([...bobFs.base.files.keys()].filter((key) => key.endsWith('.tmp'))).toEqual([]);
+    expect([...bobFs.base.files.keys()].sort()).toEqual([bobVaultPath, bobKeyPath].sort());
+
+    // Close & reopen against the exact same bytes: unread === 0 and full durable history intact.
+    const reopened = openBob();
+    expect(await reopened.sender.conversationUnread(convId)).toBe(0);
+    const history = await reopened.sender.pollMailbox(convId, { reading: true });
+    reopened.sender.close();
+    reopened.vault.close();
+    await yieldTick();
+
+    expect(history.error).toBeUndefined();
+    expect(
+      history.rows.map((row) =>
+        row.kind === 'message' ? `${row.senderLabel}:${row.body}` : row.kind,
+      ),
+    ).toEqual(['you:reply from bob', `@${alice}:first while away`, `@${alice}:second on open`]);
+    expect([...bobFs.base.files.keys()].filter((key) => key.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('handles simultaneous clearConversationUnread and pollMailbox on a fresh unopened sender without lock or ENOENT failures', async () => {
+    const node = createFakeE2eeNode();
+    const alice = 'alice-fresh-open';
+    const bob = 'bob-fresh-open';
+    const convId = 'conv-fresh-open';
+    const aliceIdentity = await enrolledIdentity(node, alice);
+    const bobIdentity = await enrolledIdentity(node, bob);
+
+    const aliceVault = new TypedRatchetVault(new MemoryVaultStore());
+    const aliceSender = createVaultE2eeSender({
+      account: TEST_ACCOUNT,
+      allowInsecureKeyFile: false,
+      vault: aliceVault,
+      nowMs: now,
+      enrolled: {
+        identity: aliceIdentity,
+        transports: transportsFor(node, aliceIdentity, [alice, bob]),
+      },
+    });
+    await aliceSender.send(convId, 'arrived before open');
+    aliceSender.close();
+    aliceVault.close();
+
+    const bobFs = new YieldingVaultFs();
+    const bobVaultPath = '/vault/bob-fresh.vault';
+    const bobKeyPath = '/vault/keys/bob-fresh.key';
+    const openBob = () => {
+      const vault = new TypedRatchetVault(
+        new FileVaultStore({
+          provider: new GuardedFileVaultKeyProvider({
+            account: TEST_ACCOUNT,
+            allowInsecure: true,
+            path: bobKeyPath,
+            fileOperations: bobFs,
+            warn: () => undefined,
+          }),
+          account: TEST_ACCOUNT,
+          path: bobVaultPath,
+          fileOperations: bobFs,
+        }),
+      );
+      const sender = createVaultE2eeSender({
+        account: TEST_ACCOUNT,
+        allowInsecureKeyFile: true,
+        vault,
+        nowMs: now,
+        enrolled: {
+          identity: bobIdentity,
+          transports: transportsFor(node, bobIdentity, [alice, bob]),
+        },
+      });
+      return { vault, sender };
+    };
+
+    const fresh = openBob();
+    const [, polled] = await Promise.all([
+      fresh.sender.clearConversationUnread(convId),
+      fresh.sender.pollMailbox(convId, { reading: true }),
+    ]);
+    expect(polled.error).toBeUndefined();
+    expect(polled.rows).toEqual([
+      expect.objectContaining({
+        kind: 'message',
+        senderLabel: `@${alice}`,
+        body: 'arrived before open',
+        sentByViewer: false,
+      }),
+    ]);
+
+    fresh.sender.close();
+    fresh.vault.close();
+    await yieldTick();
+    expect([...bobFs.base.files.keys()].filter((key) => key.endsWith('.tmp'))).toEqual([]);
+
+    const reopened = openBob();
+    expect(await reopened.sender.conversationUnread(convId)).toBe(0);
+    const history = await reopened.sender.pollMailbox(convId, { reading: true });
+    reopened.sender.close();
+    reopened.vault.close();
+    expect(history.rows).toEqual([
+      expect.objectContaining({
+        kind: 'message',
+        senderLabel: `@${alice}`,
+        body: 'arrived before open',
+        sentByViewer: false,
+      }),
     ]);
   });
 });

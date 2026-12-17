@@ -6,8 +6,16 @@ import { describe, expect, it } from 'vitest';
 
 import { encodeRatchetState } from '@patches/crypto';
 
-import { KeyringVaultKeyProvider, type KeyringModuleLike } from './vault-key-providers.js';
-import { defaultVaultFileOperations } from './vault-file-operations.js';
+import {
+  GuardedFileVaultKeyProvider,
+  KeyringVaultKeyProvider,
+  type KeyringModuleLike,
+} from './vault-key-providers.js';
+import {
+  defaultVaultFileOperations,
+  type VaultFileHandle,
+  type VaultFileOperations,
+} from './vault-file-operations.js';
 import {
   VaultCorruptionError,
   VaultLockError,
@@ -440,6 +448,166 @@ describe('MemoryVaultStore', () => {
       store.updateRecord('s2', RECORD_C, new Map([['s1', RECORD_C]])),
     ).rejects.toBeInstanceOf(VaultTransactionError);
     expect(await store.getRecord('s2')).toBeUndefined();
+    store.close();
+  });
+
+  it('serializes concurrent updateRecord calls without losing writes', async () => {
+    const store = new MemoryVaultStore();
+    await store.open();
+    await Promise.all([
+      store.updateRecord('s1', RECORD_A),
+      store.updateRecord('s2', RECORD_B),
+      store.updateRecord('s3', RECORD_C),
+    ]);
+    expect((await store.listSessions()).sort()).toEqual(['s1', 's2', 's3']);
+    expect(await store.getRecord('s1')).toEqual(RECORD_A);
+    expect(await store.getRecord('s2')).toEqual(RECORD_B);
+    expect(await store.getRecord('s3')).toEqual(RECORD_C);
+    store.close();
+  });
+});
+
+function yieldTick(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+class YieldingVaultFs implements VaultFileOperations {
+  readonly base = new MemoryVaultFs();
+
+  async mkdir(path: string, _options: { recursive: true; mode: number }): Promise<unknown> {
+    await yieldTick();
+    return this.base.mkdir(path);
+  }
+  async openWriteExclusive(path: string, mode: number): Promise<VaultFileHandle> {
+    await yieldTick();
+    const handle = await this.base.openWriteExclusive(path, mode);
+    return {
+      async writeFile(data: Uint8Array): Promise<void> {
+        await yieldTick();
+        await handle.writeFile(data);
+      },
+      async sync(): Promise<void> {
+        await yieldTick();
+        await handle.sync();
+      },
+      async close(): Promise<void> {
+        await yieldTick();
+        await handle.close();
+      },
+    };
+  }
+  async readFile(path: string): Promise<Uint8Array> {
+    await yieldTick();
+    return this.base.readFile(path);
+  }
+  async rename(from: string, to: string): Promise<void> {
+    await yieldTick();
+    await this.base.rename(from, to);
+  }
+  async readdir(path: string): Promise<string[]> {
+    await yieldTick();
+    return this.base.readdir(path);
+  }
+  async rm(path: string, _options: { force: true }): Promise<void> {
+    await yieldTick();
+    await this.base.rm(path);
+  }
+  async chmod(path: string, mode: number): Promise<void> {
+    await yieldTick();
+    await this.base.chmod(path, mode);
+  }
+  async syncDirectory(_path: string): Promise<void> {
+    await yieldTick();
+    await this.base.syncDirectory();
+  }
+  isProcessAlive(pid: number): boolean {
+    return this.base.isProcessAlive(pid);
+  }
+}
+
+describe('FileVaultStore concurrency', () => {
+  it('serializes concurrent updateRecord calls with async fs yields, strictly monotonic generations, zero data loss, and no orphan temps', async () => {
+    const fs = new YieldingVaultFs();
+    const keyPath = '/cfg/patches/e2ee/keys/concurrent.key';
+    const vaultPath = '/cfg/patches/e2ee/concurrent.vault';
+    const observedGenerations: number[] = [];
+    const makeProvider = () => {
+      const inner = new GuardedFileVaultKeyProvider({
+        account: TEST_ACCOUNT,
+        allowInsecure: true,
+        path: keyPath,
+        fileOperations: fs,
+        warn: () => undefined,
+      });
+      return {
+        persistent: inner.persistent,
+        loadOrCreate: () => inner.loadOrCreate(),
+        advanceGeneration: async (generation: number) => {
+          observedGenerations.push(generation);
+          await inner.advanceGeneration(generation);
+        },
+        delete: () => inner.delete(),
+      };
+    };
+
+    const store = new FileVaultStore({
+      provider: makeProvider(),
+      account: TEST_ACCOUNT,
+      path: vaultPath,
+      fileOperations: fs,
+    });
+    await store.open();
+
+    const meta = new Uint8Array([7, 8, 9]);
+    await Promise.all([
+      store.updateRecord('s1', RECORD_A),
+      store.updateRecord('s2', RECORD_B),
+      store.updateRecord('s3', RECORD_C),
+      store.updateRecord('\0meta', meta),
+    ]);
+
+    expect(observedGenerations).toEqual([1, 2, 3, 4]);
+    expect((await store.listSessions()).sort()).toEqual(['\0meta', 's1', 's2', 's3'].sort());
+    expect(await store.getRecord('s1')).toEqual(RECORD_A);
+    expect(await store.getRecord('s2')).toEqual(RECORD_B);
+    expect(await store.getRecord('s3')).toEqual(RECORD_C);
+    expect(await store.getRecord('\0meta')).toEqual(meta);
+    store.close();
+
+    // Wait one tick so the best-effort lock unlink in close() settles before asserting files.
+    await yieldTick();
+    expect([...fs.base.files.keys()].filter((key) => key.endsWith('.tmp'))).toEqual([]);
+
+    const reopened = new FileVaultStore({
+      provider: makeProvider(),
+      account: TEST_ACCOUNT,
+      path: vaultPath,
+      fileOperations: fs,
+    });
+    const info = await reopened.open();
+    expect(info.generation).toBe(4);
+    expect(info.discardedTempFiles).toEqual([]);
+    expect(await reopened.getRecord('s1')).toEqual(RECORD_A);
+    expect(await reopened.getRecord('s2')).toEqual(RECORD_B);
+    expect(await reopened.getRecord('s3')).toEqual(RECORD_C);
+    expect(await reopened.getRecord('\0meta')).toEqual(meta);
+    reopened.close();
+  });
+
+  it('on commit failure cleans up only its own temporary file and leaves unrelated active temps untouched', async () => {
+    const h = harness();
+    const store = await h.open();
+    await store.updateRecord('s1', RECORD_A);
+
+    const liveOtherPid = process.pid + 10_001;
+    h.fs.alivePids.add(liveOtherPid);
+    const otherActiveTemp = `${VAULT_PATH}.${String(liveOtherPid)}.active.tmp`;
+    h.fs.files.set(otherActiveTemp, new TextEncoder().encode('other-writer'));
+
+    h.fs.crashAt = 'rename';
+    await expect(store.updateRecord('s1', RECORD_B)).rejects.toThrow();
+    expect(h.fs.files.has(otherActiveTemp)).toBe(true);
+    expect([...h.fs.files.keys()].filter((key) => key.endsWith('.tmp'))).toEqual([otherActiveTemp]);
     store.close();
   });
 });

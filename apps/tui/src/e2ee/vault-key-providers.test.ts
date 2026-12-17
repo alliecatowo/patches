@@ -11,8 +11,71 @@ import {
   createVaultKeyProvider,
   vaultAccountKey,
 } from './vault-key-providers.js';
+import type { VaultFileHandle, VaultFileOperations } from './vault-file-operations.js';
 import { VaultCorruptionError } from './vault-errors.js';
 import { MemoryVaultFs, TEST_ACCOUNT, fakeKeyring } from './test-support.js';
+
+function yieldTick(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Wraps `MemoryVaultFs` so every async step yields across the event loop, reproducing
+ * real filesystem interleaving between concurrent writers. */
+class YieldingVaultFs implements VaultFileOperations {
+  readonly base = new MemoryVaultFs();
+  onBeforeChmod?: ((path: string) => Promise<void>) | undefined;
+
+  async mkdir(path: string, _options: { recursive: true; mode: number }): Promise<unknown> {
+    await yieldTick();
+    return this.base.mkdir(path);
+  }
+  async openWriteExclusive(path: string, mode: number): Promise<VaultFileHandle> {
+    await yieldTick();
+    const handle = await this.base.openWriteExclusive(path, mode);
+    return {
+      async writeFile(data: Uint8Array): Promise<void> {
+        await yieldTick();
+        await handle.writeFile(data);
+      },
+      async sync(): Promise<void> {
+        await yieldTick();
+        await handle.sync();
+      },
+      async close(): Promise<void> {
+        await yieldTick();
+        await handle.close();
+      },
+    };
+  }
+  async readFile(path: string): Promise<Uint8Array> {
+    await yieldTick();
+    return this.base.readFile(path);
+  }
+  async rename(from: string, to: string): Promise<void> {
+    await yieldTick();
+    await this.base.rename(from, to);
+  }
+  async readdir(path: string): Promise<string[]> {
+    await yieldTick();
+    return this.base.readdir(path);
+  }
+  async rm(path: string, _options: { force: true }): Promise<void> {
+    await yieldTick();
+    await this.base.rm(path);
+  }
+  async chmod(path: string, mode: number): Promise<void> {
+    if (this.onBeforeChmod !== undefined) await this.onBeforeChmod(path);
+    await yieldTick();
+    await this.base.chmod(path, mode);
+  }
+  async syncDirectory(_path: string): Promise<void> {
+    await yieldTick();
+    await this.base.syncDirectory();
+  }
+  isProcessAlive(pid: number): boolean {
+    return this.base.isProcessAlive(pid);
+  }
+}
 
 const ACCOUNT_KEY = vaultAccountKey(TEST_ACCOUNT);
 
@@ -156,6 +219,109 @@ describe('GuardedFileVaultKeyProvider', () => {
     });
     await expect(provider.loadOrCreate()).rejects.toBeInstanceOf(VaultCorruptionError);
   });
+
+  it('serializes concurrent advanceGeneration calls with async fs yields without ENOENT or orphan temps', async () => {
+    const fs = new YieldingVaultFs();
+    const provider = new GuardedFileVaultKeyProvider({
+      account: TEST_ACCOUNT,
+      allowInsecure: true,
+      path: keyPath,
+      fileOperations: fs,
+      warn: () => undefined,
+    });
+    const initial = await provider.loadOrCreate();
+
+    const firstBatch = [
+      provider.advanceGeneration(2),
+      provider.advanceGeneration(7),
+      provider.advanceGeneration(4),
+    ];
+    await yieldTick();
+    await yieldTick();
+    await Promise.all([
+      ...firstBatch,
+      provider.advanceGeneration(9),
+      provider.advanceGeneration(3),
+      provider.advanceGeneration(6),
+    ]);
+
+    const reloaded = await new GuardedFileVaultKeyProvider({
+      account: TEST_ACCOUNT,
+      allowInsecure: true,
+      path: keyPath,
+      fileOperations: fs,
+      warn: () => undefined,
+    }).loadOrCreate();
+    expect(reloaded.wrappingKey).toEqual(initial.wrappingKey);
+    expect(reloaded.generation).toBe(9);
+    expect([...fs.base.files.keys()]).toEqual([keyPath]);
+  });
+
+  it('never deletes an unrelated active temporary file during a routine write or concurrent load', async () => {
+    const fs = new YieldingVaultFs();
+    const provider = new GuardedFileVaultKeyProvider({
+      account: TEST_ACCOUNT,
+      allowInsecure: true,
+      path: keyPath,
+      fileOperations: fs,
+      warn: () => undefined,
+    });
+    await provider.loadOrCreate();
+
+    // 1. A live sibling process's temp file must survive a routine advanceGeneration write.
+    const liveOtherPid = process.pid + 10_000;
+    fs.base.alivePids.add(liveOtherPid);
+    const foreignActiveTemp = `${keyPath}.${String(liveOtherPid)}.foreign-active.tmp`;
+    fs.base.files.set(foreignActiveTemp, new TextEncoder().encode('in-flight-foreign'));
+    const deadOrphanTemp = `${keyPath}.4242.dead-orphan.tmp`;
+    fs.base.files.set(deadOrphanTemp, new TextEncoder().encode('crashed-orphan'));
+
+    await provider.advanceGeneration(3);
+    expect(fs.base.files.has(foreignActiveTemp)).toBe(true);
+    // Routine writes do not sweep sibling temp files at all.
+    expect(fs.base.files.has(deadOrphanTemp)).toBe(true);
+
+    // 2. An in-flight in-process temp paused before chmod must survive a concurrent loadOrCreate
+    //    sweep on a second provider instance, while the dead orphan IS swept.
+    let releaseChmod: (() => void) | undefined;
+    let reachedChmod: (() => void) | undefined;
+    const chmodEntered = new Promise<void>((resolve) => {
+      reachedChmod = resolve;
+    });
+    const chmodGate = new Promise<void>((resolve) => {
+      releaseChmod = resolve;
+    });
+    fs.onBeforeChmod = async (targetPath: string) => {
+      if (targetPath.endsWith('.tmp')) {
+        fs.onBeforeChmod = undefined;
+        reachedChmod?.();
+        await chmodGate;
+      }
+    };
+
+    const inFlightWrite = provider.advanceGeneration(5);
+    await chmodEntered;
+
+    const concurrentReader = new GuardedFileVaultKeyProvider({
+      account: TEST_ACCOUNT,
+      allowInsecure: true,
+      path: keyPath,
+      fileOperations: fs,
+      warn: () => undefined,
+    });
+    await concurrentReader.loadOrCreate();
+
+    // Dead orphan was swept on load; foreign live PID temp was preserved; in-flight temp survived.
+    expect(fs.base.files.has(deadOrphanTemp)).toBe(false);
+    expect(fs.base.files.has(foreignActiveTemp)).toBe(true);
+
+    releaseChmod?.();
+    await inFlightWrite;
+
+    const finalState = await concurrentReader.loadOrCreate();
+    expect(finalState.generation).toBe(5);
+    expect([...fs.base.files.keys()].sort()).toEqual([foreignActiveTemp, keyPath].sort());
+  });
 });
 
 describe('PassphraseVaultKeyProvider', () => {
@@ -293,6 +459,38 @@ describe('PassphraseVaultKeyProvider', () => {
       warn: () => undefined,
     });
     await expect(provider.loadOrCreate()).rejects.toBeInstanceOf(VaultCorruptionError);
+  });
+
+  it('serializes concurrent advanceGeneration calls with async fs yields without ENOENT or orphan temps', async () => {
+    const fs = new YieldingVaultFs();
+    const passphrase = 'correct horse battery staple';
+    const provider = new PassphraseVaultKeyProvider({
+      account: TEST_ACCOUNT,
+      allowInsecure: true,
+      getPassphrase: () => Promise.resolve(passphrase),
+      path: keyPath,
+      fileOperations: fs,
+      warn: () => undefined,
+    });
+    const initial = await provider.loadOrCreate();
+
+    await Promise.all([
+      provider.advanceGeneration(2),
+      provider.advanceGeneration(5),
+      provider.advanceGeneration(3),
+    ]);
+
+    const reloaded = await new PassphraseVaultKeyProvider({
+      account: TEST_ACCOUNT,
+      allowInsecure: true,
+      getPassphrase: () => Promise.resolve(passphrase),
+      path: keyPath,
+      fileOperations: fs,
+      warn: () => undefined,
+    }).loadOrCreate();
+    expect(reloaded.wrappingKey).toEqual(initial.wrappingKey);
+    expect(reloaded.generation).toBe(5);
+    expect([...fs.base.files.keys()]).toEqual([keyPath]);
   });
 });
 
