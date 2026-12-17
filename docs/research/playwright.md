@@ -20,3 +20,12 @@ Linux-only wrapper process—not Playwright configuration—is the isolation bou
 Vite with a small runtime allowlist plus the attested proxy origin and service-worker opt-out.
 The E2E Vite config also disables `.env` loading. Remote browser writes remain disabled until
 H-024 can attest preview metadata and its database-parent policy.
+
+`e2ee-first-message.spec.ts` covers the read side of #404 with two disposable browser
+accounts. It aborts only the recipient's read-state update and checks the real lab still
+reports the message as unread after reload. The browser must keep the badge and divider
+cleared while it can still display the decrypted message. The journey then restores the
+request path and checks that reopening the thread clears the lab's unread count too.
+On a fresh lab database the worker creates the first signing era after the server starts.
+If enrollment reports messaging as disabled, restart the owned lab processes after the
+worker has provisioned that era so the server loads it at startup.
