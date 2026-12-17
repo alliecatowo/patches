@@ -63,8 +63,8 @@ export function inboundMessageRow(record: InboundMessageRecord): InboxMessageRow
 
 /**
  * The subset of a drain's rows worth persisting: received `message` rows only. Anything
- * `sentByViewer` came from the own-message store, and the system rows
- * (quarantine/undisplayable/history) are content-free metadata the drain delivers once.
+ * `sentByViewer` came from the own-message store, and the non-chat rows
+ * (including transferred history) have a separate display record.
  */
 export function inboundMessagesToRecords(rows: readonly InboxRow[]): InboundMessageRecord[] {
   const records: InboundMessageRecord[] = [];

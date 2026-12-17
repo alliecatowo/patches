@@ -31,6 +31,8 @@ The background receive journey in the same spec covers the other side of #404. T
 leaves the thread, goes offline, and reconnects on Home while the sender stays online. The
 journey waits for a real mailbox acknowledgement, marks only the node's copy read, reloads
 the recipient's browser, and checks the device-local unread badge and encrypted history.
+After the thread is read, the test reloads and checks that the enrolled browser's vault
+contains an explicit unread count of zero.
 On a fresh lab database the worker creates the first signing era after the server starts.
 If enrollment reports messaging as disabled, restart the owned lab processes after the
 worker has provisioned that era so the server loads it at startup.

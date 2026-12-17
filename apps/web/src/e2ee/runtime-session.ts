@@ -45,6 +45,7 @@ import {
   mergeInboundMessages,
 } from './inbound-messages.js';
 import { parseHistoryTransfer } from './history-transfer.js';
+import { inboxNoticeKey, prepareInboxNotice } from './inbox-notices.js';
 import type { LocalDeviceIdentity } from './local-identity.js';
 import { maintainPrekeys } from './prekey-maintenance.js';
 import type { RatchetSessionVault } from './vault.js';
@@ -142,7 +143,6 @@ interface MailboxPollOptions {
   readonly onCommitted?: ((conversationId: string) => void) | undefined;
   readonly stopped?: (() => boolean) | undefined;
   readonly skip?: ((conversationId: string) => boolean) | undefined;
-  readonly onRow?: ((conversationId: string, row: InboxRow) => void) | undefined;
 }
 
 export class E2eeSessionRuntime {
@@ -515,10 +515,7 @@ export class E2eeSessionRuntime {
         if (filter?.skip?.(envelope.conversationId)) continue;
         try {
           const row = await this.processEnvelope(envelope, filter?.onCommitted);
-          if (row !== undefined) {
-            rows.push(row);
-            filter?.onRow?.(envelope.conversationId, row);
-          }
+          rows.push(row);
           acknowledged.push(envelope.envelopeId);
         } catch (caught) {
           if (isReplayDuplicate(caught)) {
@@ -544,7 +541,9 @@ export class E2eeSessionRuntime {
             break;
           }
           const reason = quarantineReasonFor(caught);
+          const row = { kind: 'quarantined', id: envelope.envelopeId, reason } as const;
           try {
+            await this.persistNotice(envelope.conversationId, row);
             await this.quarantineStore.record({
               envelopeId: envelope.envelopeId,
               conversationId: envelope.conversationId,
@@ -558,9 +557,7 @@ export class E2eeSessionRuntime {
             break;
           }
           quarantinedThisDrain += 1;
-          const row = { kind: 'quarantined', id: envelope.envelopeId, reason } as const;
           rows.push(row);
-          filter?.onRow?.(envelope.conversationId, row);
           acknowledged.push(envelope.envelopeId);
         }
       }
@@ -596,10 +593,23 @@ export class E2eeSessionRuntime {
     }
   }
 
+  private async persistNotice(
+    conversationId: string,
+    row: Exclude<InboxRow, { kind: 'message' }>,
+  ): Promise<typeof row> {
+    return this.localReceiveStep(async () => {
+      const notice = await prepareInboxNotice(this.vault, conversationId, row);
+      if (notice !== undefined) {
+        await this.vault.putOpaqueRecord(inboxNoticeKey(conversationId), notice);
+      }
+      return row;
+    });
+  }
+
   private async processEnvelope(
     envelope: E2eeMailboxEnvelopeLike,
     onCommitted?: (conversationId: string) => void,
-  ): Promise<InboxRow | undefined> {
+  ): Promise<InboxRow> {
     const sentByViewer = envelope.senderActorId === this.identity.actorId;
     const senderLabel = sentByViewer ? 'you' : `@${envelope.senderActorId}`;
     if (
@@ -607,7 +617,10 @@ export class E2eeSessionRuntime {
       envelope.frankingTag?.profile === undefined ||
       envelope.frankingTag.profile === ''
     ) {
-      return { kind: 'undisplayable', id: envelope.envelopeId };
+      return this.persistNotice(envelope.conversationId, {
+        kind: 'undisplayable',
+        id: envelope.envelopeId,
+      });
     }
     const epoch = epochToNumber(envelope.membershipEpoch);
     const context = {
@@ -739,12 +752,19 @@ export class E2eeSessionRuntime {
     }
     if (!initialSetup && !sawSession) {
       // No session yet and nothing to bootstrap from: never guess.
-      return { kind: 'undisplayable', id: envelope.envelopeId };
+      return this.persistNotice(envelope.conversationId, {
+        kind: 'undisplayable',
+        id: envelope.envelopeId,
+      });
     }
     if (opened === undefined || openedKey === undefined) {
       // ADR 0025 §4 — neutral placeholder, still acknowledged, never rendered, never silent.
       // No existing session was advanced, so a later delivery from any of them still opens.
-      return { kind: 'unverifiable', id: envelope.envelopeId, senderLabel };
+      return this.persistNotice(envelope.conversationId, {
+        kind: 'unverifiable',
+        id: envelope.envelopeId,
+        senderLabel,
+      });
     }
 
     const row = this.openedInboxRow(envelope, opened.output, sentByViewer, senderLabel);
@@ -781,7 +801,10 @@ export class E2eeSessionRuntime {
     const counted = await this.localReceiveStep(async () => {
       const records = new Map<string, Uint8Array>();
       const conversationId = envelope.conversationId;
-      if (row.kind === 'message' && !row.sentByViewer) {
+      if (row.kind !== 'message') {
+        const notice = await prepareInboxNotice(this.vault, conversationId, row);
+        if (notice !== undefined) records.set(inboxNoticeKey(conversationId), notice);
+      } else if (!row.sentByViewer) {
         const existing = await loadInboundMessages(this.vault, conversationId);
         if (!existing.some((record) => record.id === row.id)) {
           records.set(

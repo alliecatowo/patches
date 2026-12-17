@@ -1,6 +1,7 @@
 import { expect, test, type Browser, type Page, type TestInfo } from '@playwright/test';
 
 import type { api as browserApi } from '../src/api/client.js';
+import type { webE2ee as browserWebE2ee } from '../src/e2ee/web-e2ee.js';
 
 import { assertManagedWebBase } from './safety.js';
 
@@ -321,6 +322,20 @@ test('receives unread encrypted messages outside the thread and keeps the count 
       await expect(recipient.page.getByText(unreadMessage)).toBeVisible();
       await recipient.page.goto('/messages');
       await expect(thread).toBeVisible();
+      await expect(
+        recipient.page.getByRole('button', { name: 'New direct message' }),
+      ).toBeVisible();
+
+      // Inspect the real device vault after reload. A missing record would also hide
+      // the badge against a node count of zero, even with broken local persistence.
+      const persistedUnread = await recipient.page.evaluate(
+        async ({ e2eeModule, id }) => {
+          const { webE2ee } = (await import(e2eeModule)) as { webE2ee: typeof browserWebE2ee };
+          return webE2ee().getUnreadCount(id);
+        },
+        { e2eeModule: '/src/e2ee/web-e2ee.ts', id: conversationId },
+      );
+      expect(persistedUnread).toBe(0);
       await expect(badge).toHaveCount(0);
     } finally {
       await recipient.close();

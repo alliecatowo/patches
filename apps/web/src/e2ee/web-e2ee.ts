@@ -36,6 +36,7 @@ import { logger } from '../lib/log.js';
 import type { InboxMessageRow, InboxRow } from './runtime.js';
 import { E2eeNotEnrolledError } from './runtime.js';
 import { inboundMessageRow, loadInboundMessages } from './inbound-messages.js';
+import { loadInboxNotices } from './inbox-notices.js';
 import { clearUnread, loadUnread } from './conversation-unread.js';
 import {
   loadOwnMessages,
@@ -189,8 +190,6 @@ class WebE2eeManager {
   /** Ids, counts and transport status codes only — never a body, a handle, or key
    * material (§183.1, §194); `log.ts` does not redact its input. */
   readonly #log = logger('web-e2ee');
-  /** Conversation id -> every row drained for it in this session. See `poll()`. */
-  private readonly drained = new Map<string, InboxRow[]>();
 
   constructor(options: WebE2eeManagerOptions = {}) {
     this.api = options.api ?? api;
@@ -240,7 +239,6 @@ class WebE2eeManager {
     this.actorId = undefined;
     this.identityEvents = new Map();
     this.identityEventsSnapshot = [];
-    this.drained.clear();
   }
 
   private dropVaultLock(): void {
@@ -585,13 +583,6 @@ class WebE2eeManager {
     for (const listener of this.unreadListeners) listener();
   }
 
-  private rememberMailboxRow(conversationId: string, row: InboxRow): void {
-    if (row.kind === 'message') return;
-    const cached = this.drained.get(conversationId) ?? [];
-    cached.push(row);
-    this.drained.set(conversationId, cached);
-  }
-
   /** Drain the account mailbox while leaving its open thread to its foreground reader. */
   async pollBackground(
     actorId: string,
@@ -611,9 +602,6 @@ class WebE2eeManager {
         skip: (conversationId) => conversationId === activeConversation(),
         onCommitted: () => {
           if (!stopped()) this.notifyUnread();
-        },
-        onRow: (conversationId, row) => {
-          if (!stopped()) this.rememberMailboxRow(conversationId, row);
         },
       });
       if (result.error !== undefined) throw new WebE2eeUnavailableError(result.error);
@@ -647,9 +635,6 @@ class WebE2eeManager {
           onCommitted: () => {
             if (isBound()) this.notifyUnread();
           },
-          onRow: (_, row) => {
-            if (isBound()) this.rememberMailboxRow(conversationId, row);
-          },
         });
         failed = result.error !== undefined;
       } catch {
@@ -659,13 +644,19 @@ class WebE2eeManager {
 
       const own = await loadOwnMessages(vault, conversationId);
       const inbound = await loadInboundMessages(vault, conversationId);
+      let notices: readonly InboxRow[] = [];
+      try {
+        notices = await loadInboxNotices(vault, conversationId);
+      } catch {
+        // Keep readable chat and report degraded delivery if the notice record fails.
+        failed = true;
+      }
       if (stopped()) throw new E2eeNotEnrolledError();
       const merged = mergeOwnMessages(own, inbound.map(inboundMessageRow));
-      const cached = this.drained.get(conversationId) ?? [];
       const seen = new Set(merged.map((row) => row.id));
       const watermark = inbound.at(-1)?.id;
       return {
-        rows: [...merged, ...cached.filter((row) => !seen.has(row.id))],
+        rows: [...merged, ...notices.filter((row) => !seen.has(row.id))],
         failed,
         confirmRead: (isCurrent) =>
           this.enqueue(async () => {
