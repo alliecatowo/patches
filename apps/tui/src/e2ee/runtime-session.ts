@@ -602,6 +602,7 @@ export class E2eeSessionRuntime {
           acknowledged.push(envelope.envelopeId);
         } catch (caught) {
           if (stopped?.() === true) break;
+          if (skip?.(envelope.conversationId) === true) continue;
           if (isReplayDuplicate(caught)) {
             // Already processed and committed before a lost ack — safe to acknowledge
             // again so the mailbox drains; nothing is rendered twice.
@@ -629,8 +630,15 @@ export class E2eeSessionRuntime {
           const row = { kind: 'quarantined', id: envelope.envelopeId, reason } as const;
           try {
             if (stopped?.() === true) break;
-            await this.persistNotice(envelope.conversationId, row);
+            if (skip?.(envelope.conversationId) === true) continue;
+            const persisted = await this.persistNotice(envelope.conversationId, row, {
+              stopped,
+              skip,
+            });
+            if (persisted.stopped) break;
+            if (persisted.skipped) continue;
             if (stopped?.() === true) break;
+            if (skip?.(envelope.conversationId) === true) continue;
             await this.quarantineStore.record({
               envelopeId: envelope.envelopeId,
               conversationId: envelope.conversationId,
@@ -639,6 +647,7 @@ export class E2eeSessionRuntime {
             });
           } catch {
             if (stopped?.() === true) break;
+            if (skip?.(envelope.conversationId) === true) continue;
             // The quarantine could not be recorded: leave the envelope unacknowledged rather
             // than skipping it with no local trace that anything was skipped at all.
             error = E2EE_RECEIVE_UNAVAILABLE_COPY;
@@ -668,14 +677,33 @@ export class E2eeSessionRuntime {
     };
   }
 
-  private async persistNotice(conversationId: string, row: InboxNotice): Promise<InboxNotice> {
-    await this.localReceiveStep(async () => {
-      const notice = await prepareInboxNotice(this.vault, conversationId, row);
-      if (notice !== undefined) {
-        await this.vault.putOpaqueRecord(inboxNoticeKey(conversationId), notice);
-      }
-    });
-    return row;
+  private async persistNotice(
+    conversationId: string,
+    row: InboxNotice,
+    hooks?: {
+      readonly skip?: ((conversationId: string) => boolean) | undefined;
+      readonly stopped?: (() => boolean) | undefined;
+    },
+  ): Promise<
+    | { readonly row: InboxNotice; readonly stopped?: false; readonly skipped?: false }
+    | { readonly row?: undefined; readonly stopped: true; readonly skipped?: false }
+    | { readonly row?: undefined; readonly stopped?: false; readonly skipped: true }
+  > {
+    const stopped = hooks?.stopped;
+    const skip = hooks?.skip;
+    if (stopped?.() === true) return { stopped: true };
+    if (skip?.(conversationId) === true) return { skipped: true };
+    const notice = await this.localReceiveStep(() =>
+      prepareInboxNotice(this.vault, conversationId, row),
+    );
+    if (stopped?.() === true) return { stopped: true };
+    if (skip?.(conversationId) === true) return { skipped: true };
+    if (notice !== undefined) {
+      await this.localReceiveStep(() =>
+        this.vault.putOpaqueRecord(inboxNoticeKey(conversationId), notice),
+      );
+    }
+    return { row };
   }
 
   /**
@@ -733,13 +761,17 @@ export class E2eeSessionRuntime {
     ) {
       if (stopped?.() === true) return aborted();
       if (skip?.(envelope.conversationId) === true) return skipped();
-      return {
-        row: await this.persistNotice(envelope.conversationId, {
+      const persisted = await this.persistNotice(
+        envelope.conversationId,
+        {
           kind: 'undisplayable',
           id: envelope.envelopeId,
-        }),
-        control: undefined,
-      };
+        },
+        { stopped, skip },
+      );
+      if (persisted.stopped) return aborted();
+      if (persisted.skipped) return skipped();
+      return { row: persisted.row, control: undefined };
     }
     const epoch = epochToNumber(envelope.membershipEpoch);
     const context = {
@@ -756,6 +788,7 @@ export class E2eeSessionRuntime {
     );
     const peer = await this.localReceiveStep(() => this.sessions.withLegacy(baseId));
     if (stopped?.() === true) return aborted();
+    if (skip?.(envelope.conversationId) === true) return skipped();
 
     const open = (
       state: DoubleRatchetState,
@@ -824,8 +857,10 @@ export class E2eeSessionRuntime {
     let sawSession = false;
     for (const entry of candidates) {
       if (stopped?.() === true) return aborted();
+      if (skip?.(envelope.conversationId) === true) return skipped();
       const state = await this.localReceiveStep(() => this.vault.getSession(entry.key));
       if (stopped?.() === true) return aborted();
+      if (skip?.(envelope.conversationId) === true) return skipped();
       if (state === undefined) continue;
       sawSession = true;
       opened = open(state, message);
@@ -846,11 +881,13 @@ export class E2eeSessionRuntime {
       handshakeId !== undefined
     ) {
       if (stopped?.() === true) return aborted();
+      if (skip?.(envelope.conversationId) === true) return skipped();
       const setup = initialSetup;
       const initiatorRoster = await this.localReceiveStep(() =>
         this.mailboxTransport.loadPeerRoster(setup.senderActorId),
       );
       if (stopped?.() === true) return aborted();
+      if (skip?.(envelope.conversationId) === true) return skipped();
       // Issue #278: a rotated signed prekey may still be named by an initial message an
       // initiator sealed just before rotation reached them — `loadStoredEnrollment` (not the
       // in-memory `this.identity`, which never carries retained material) is the source of
@@ -859,6 +896,7 @@ export class E2eeSessionRuntime {
         loadStoredEnrollment(this.vault, this.nowMs()),
       );
       if (stopped?.() === true) return aborted();
+      if (skip?.(envelope.conversationId) === true) return skipped();
       const established = establishResponderSession({
         identity: this.identity,
         setup,
@@ -879,25 +917,33 @@ export class E2eeSessionRuntime {
     if (skip?.(envelope.conversationId) === true) return skipped();
     if (!initialSetup && !sawSession) {
       // No session yet and nothing to bootstrap from: never guess.
-      return {
-        row: await this.persistNotice(envelope.conversationId, {
+      const persisted = await this.persistNotice(
+        envelope.conversationId,
+        {
           kind: 'undisplayable',
           id: envelope.envelopeId,
-        }),
-        control: undefined,
-      };
+        },
+        { stopped, skip },
+      );
+      if (persisted.stopped) return aborted();
+      if (persisted.skipped) return skipped();
+      return { row: persisted.row, control: undefined };
     }
     if (opened === undefined || openedKey === undefined) {
       // ADR 0025 §4 — neutral placeholder, still acknowledged, never rendered, never silent.
       // No existing session was advanced, so a later delivery from any of them still opens.
-      return {
-        row: await this.persistNotice(envelope.conversationId, {
+      const persisted = await this.persistNotice(
+        envelope.conversationId,
+        {
           kind: 'unverifiable',
           id: envelope.envelopeId,
           senderLabel,
-        }),
-        control: undefined,
-      };
+        },
+        { stopped, skip },
+      );
+      if (persisted.stopped) return aborted();
+      if (persisted.skipped) return skipped();
+      return { row: persisted.row, control: undefined };
     }
 
     const outcome = this.decodeOpenedOutcome(envelope, opened.output, sentByViewer, senderLabel);
@@ -937,16 +983,16 @@ export class E2eeSessionRuntime {
     const key = openedKey;
     const advanced = opened.state;
     const { row } = outcome;
-    let committedUnread = false;
-    await this.localReceiveStep(async () => {
-      const records = new Map<string, Uint8Array>();
-      const conversationId = envelope.conversationId;
+    const conversationId = envelope.conversationId;
+    const records = await this.localReceiveStep(async () => {
+      const prepared = new Map<string, Uint8Array>();
       if (row !== undefined) {
         if (row.kind !== 'message') {
           const notice = await prepareInboxNotice(this.vault, conversationId, row);
-          if (notice !== undefined) records.set(inboxNoticeKey(conversationId), notice);
+          if (notice !== undefined) prepared.set(inboxNoticeKey(conversationId), notice);
         } else {
           const existing = await loadInboundMessages(this.vault, conversationId);
+          if (stopped?.() === true || skip?.(conversationId) === true) return prepared;
           if (!existing.some((record) => record.id === row.id)) {
             const inboundRecord = row.sentByViewer
               ? {
@@ -960,7 +1006,7 @@ export class E2eeSessionRuntime {
                   senderLabel: row.senderLabel,
                   body: row.body,
                 };
-            records.set(
+            prepared.set(
               inboundRecordKey(conversationId),
               encodeInboundMessages(mergeInboundMessages(existing, [inboundRecord])),
             );
@@ -968,7 +1014,7 @@ export class E2eeSessionRuntime {
             // bumping unread; only newly received peer chat messages count toward unread.
             if (countUnread && !row.sentByViewer) {
               const prior = (await loadUnread(this.vault, conversationId)) ?? 0;
-              records.set(
+              prepared.set(
                 unreadRecordKey(conversationId),
                 encodeUnread(Math.min(prior + 1, 0xffffffff)),
               );
@@ -976,9 +1022,14 @@ export class E2eeSessionRuntime {
           }
         }
       }
-      await this.sessions.commitReceive(key, advanced, records, peerUpdate);
-      committedUnread = records.has(unreadRecordKey(conversationId));
+      return prepared;
     });
+    if (stopped?.() === true) return aborted();
+    if (skip?.(conversationId) === true) return skipped();
+    await this.localReceiveStep(() =>
+      this.sessions.commitReceive(key, advanced, records, peerUpdate),
+    );
+    const committedUnread = records.has(unreadRecordKey(conversationId));
 
     // ADR 0020 §5: the one-time private key answers exactly one handshake. Removed only now,
     // strictly after the session commit above — a crash before that commit leaves the prekey in

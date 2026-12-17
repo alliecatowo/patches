@@ -456,7 +456,7 @@ export function App({
   const sessionRef = useRef<ActiveSession | undefined>(session);
   useLayoutEffect(() => {
     sessionRef.current = session;
-  });
+  }, [session]);
   const sessionUserId = session?.userId;
   // Stable across renders (sessionManager is a `useState` initializer) — passed to
   // screens that key an effect off it (`ProfileScreen`'s relationship fetch); an
@@ -681,7 +681,15 @@ export function App({
    */
   useEffect(() => {
     const activeSession = sessionRef.current;
-    if (sessionUserId === undefined || activeSession === undefined) return;
+    if (sessionUserId === undefined || activeSession === undefined) {
+      if (sessionUserId === undefined) {
+        mainActiveConversationRef.current = undefined;
+        drawerActiveConversationRef.current = undefined;
+        triggerBackgroundPollRef.current = undefined;
+        e2eeSenders.close();
+      }
+      return;
+    }
     let cancelled = false;
     const sender = e2eeSenderFor(activeSession);
     void sender
@@ -918,7 +926,10 @@ export function App({
    */
   const receiveE2eeRows = useCallback(
     (conversationId: string): Promise<E2eeDrain> => {
-      const sender = session === undefined ? undefined : e2eeSenderFor(session);
+      const sender =
+        session === undefined || sessionRef.current?.userId !== session.userId
+          ? undefined
+          : e2eeSenderFor(session);
       // Keying on `e2eeEnrolledDeviceId` ensures an already-open thread drains immediately
       // once startup `restoreEnrollment()` binds the device instead of waiting 5s.
       if (
@@ -959,7 +970,10 @@ export function App({
    */
   const conversationUnreadFn = useCallback(
     (conversationId: string): Promise<number | undefined> => {
-      const sender = session === undefined ? undefined : e2eeSenderFor(session);
+      const sender =
+        session === undefined || sessionRef.current?.userId !== session.userId
+          ? undefined
+          : e2eeSenderFor(session);
       return sender === undefined
         ? Promise.resolve(undefined)
         : sender.conversationUnread(conversationId);
@@ -972,7 +986,10 @@ export function App({
    */
   const clearConversationUnreadFn = useCallback(
     (conversationId: string): void => {
-      const sender = session === undefined ? undefined : e2eeSenderFor(session);
+      const sender =
+        session === undefined || sessionRef.current?.userId !== session.userId
+          ? undefined
+          : e2eeSenderFor(session);
       if (sender === undefined) return;
       void sender.clearConversationUnread(conversationId).catch(() => {
         const nextFault = sender.fault();
@@ -1733,14 +1750,19 @@ export function App({
   async function logout(): Promise<void> {
     sessionRef.current = undefined;
     teardownE2eeSession();
+    setSession(undefined);
     setDmDrawerRequested(false);
     setDrawerRequested(false);
     try {
       await sessionManager.logout();
     } catch {
       // Local credentials and session are already cleared in SessionManager's finally.
+    } finally {
+      if (sessionRef.current === undefined) {
+        teardownE2eeSession();
+      }
     }
-    setSession(undefined);
+    if (sessionRef.current !== undefined) return;
     setReactionOverrides(new Map());
     // B-043's background-snapshot cache is shared across mounts by design — clear it
     // here for the same reason `reactionOverrides` is cleared above: a signed-out

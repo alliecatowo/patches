@@ -19,12 +19,12 @@ import {
 import { E2EE_FRANKING_PROFILE_V1, encodeControlEnvelope } from '@patches/domain';
 import { describe, expect, it } from 'vitest';
 
-import { loadUnread } from './conversation-unread.js';
+import { loadUnread, unreadRecordKey } from './conversation-unread.js';
 import { approveLinkOffer, beginDeviceLinkOffer, pollLinkedEnrollment } from './device-link.js';
 import { ENROLLMENT_RECORD_KEY, enrollThisDevice, loadStoredEnrollment } from './enrollment.js';
 import { buildHistoryTransfer } from './history-transfer.js';
-import { loadInboundMessages } from './inbound-messages.js';
-import { loadInboxNotices } from './inbox-notices.js';
+import { inboundRecordKey, loadInboundMessages } from './inbound-messages.js';
+import { inboxNoticeKey, loadInboxNotices } from './inbox-notices.js';
 import { selfPrekeyBundle, type LocalDeviceIdentity } from './local-identity.js';
 import { E2eeSessionRuntime } from './runtime-session.js';
 import {
@@ -1281,5 +1281,331 @@ describe('E2eeSessionRuntime — background poll filter hooks (skip, stopped, on
     expect(closeRes.error).toBeUndefined();
     expect(closedCommits).toEqual([]);
     expect(closedAcked).toEqual([]);
+  });
+
+  it.each(['inbound', 'unread'] as const)(
+    'aborts with zero vault commit, zero onCommitted, and zero ACK when stopped() flips true during %s read right before commitReceive',
+    async (phase) => {
+      const ctx = await setupTwoParty(`stop-precommit-${phase}`);
+      const conv = `conv-stop-precommit-${phase}`;
+      await ctx.runtimeA.send(conv, `stop during ${phase}`, `req-stop-${phase}`);
+
+      const targetKey = phase === 'inbound' ? inboundRecordKey(conv) : unreadRecordKey(conv);
+      let isStopped = false;
+      let triggered = false;
+      let commitAttempts = 0;
+      const acked: string[] = [];
+      const committed: string[] = [];
+
+      const baseVault = ctx.vaultB;
+      const spiedVault: RatchetSessionVault = {
+        open: () => baseVault.open(),
+        listSessions: () => baseVault.listSessions(),
+        getSession: (id) => baseVault.getSession(id),
+        stageSend: (id, next) => baseVault.stageSend(id, next),
+        confirmSend: (id, succ) => baseVault.confirmSend(id, succ),
+        applyUpdate: (id, next, associated) => {
+          commitAttempts += 1;
+          return baseVault.applyUpdate(id, next, associated);
+        },
+        deleteSession: (id) => baseVault.deleteSession(id),
+        getOpaqueRecord: async (key) => {
+          const result = await baseVault.getOpaqueRecord(key);
+          if (key === targetKey) {
+            triggered = true;
+            isStopped = true;
+          }
+          return result;
+        },
+        putOpaqueRecord: (key, value) => baseVault.putOpaqueRecord(key, value),
+        wipe: () => baseVault.wipe(),
+        close: () => baseVault.close(),
+      };
+      const baseMailbox = fakeMessagingMailboxTransport({
+        node: ctx.node,
+        deviceId: ctx.storedB.deviceId,
+        nowMs: ctx.now,
+      });
+      const runtime = new E2eeSessionRuntime({
+        vault: spiedVault,
+        identity: ctx.storedB,
+        sendTransport: fakeMessagingSendTransport({
+          node: ctx.node,
+          actorId: ctx.bob,
+          deviceId: ctx.storedB.deviceId,
+          participantActorIds: [ctx.alice, ctx.bob],
+          nowMs: ctx.now,
+        }),
+        mailboxTransport: {
+          ...baseMailbox,
+          acknowledge: (ids) => {
+            acked.push(...ids);
+            return baseMailbox.acknowledge(ids);
+          },
+        },
+        nowMs: ctx.now,
+      });
+
+      const res = await runtime.pollMailbox({
+        countUnread: true,
+        stopped: () => isStopped,
+        onCommitted: (cid) => committed.push(cid),
+      });
+
+      expect(triggered).toBe(true);
+      expect(res.error).toBeUndefined();
+      expect(res.rows).toEqual([]);
+      expect(commitAttempts).toBe(0);
+      expect(committed).toEqual([]);
+      expect(acked).toEqual([]);
+      expect(
+        (await baseVault.listSessions()).filter((key) => key.startsWith(`${conv}\u0000`)),
+      ).toEqual([]);
+      expect((await loadSessionIndex(baseVault)).size).toBe(0);
+      expect(await loadInboundMessages(baseVault, conv)).toEqual([]);
+      expect(await loadUnread(baseVault, conv)).toBeUndefined();
+      expect(ctx.node.mailboxesByDevice.get(ctx.storedB.deviceId)).toHaveLength(1);
+    },
+  );
+
+  it.each(['inbound', 'unread'] as const)(
+    'skips with zero vault commit, zero onCommitted, and zero ACK when skip() flips true during %s read right before commitReceive',
+    async (phase) => {
+      const ctx = await setupTwoParty(`skip-precommit-${phase}`);
+      const convSkipped = `conv-skip-precommit-${phase}`;
+      const convOther = `conv-other-precommit-${phase}`;
+      await ctx.runtimeA.send(convSkipped, `skip during ${phase}`, `req-skip-${phase}-1`);
+      await ctx.runtimeA.send(convOther, 'other thread message', `req-skip-${phase}-2`);
+
+      const targetKey =
+        phase === 'inbound' ? inboundRecordKey(convSkipped) : unreadRecordKey(convSkipped);
+      let skippedConv: string | undefined;
+      let triggered = false;
+      const committedKeys: string[] = [];
+      const acked: string[] = [];
+      const committed: string[] = [];
+
+      const baseVault = ctx.vaultB;
+      const spiedVault: RatchetSessionVault = {
+        open: () => baseVault.open(),
+        listSessions: () => baseVault.listSessions(),
+        getSession: (id) => baseVault.getSession(id),
+        stageSend: (id, next) => baseVault.stageSend(id, next),
+        confirmSend: (id, succ) => baseVault.confirmSend(id, succ),
+        applyUpdate: (id, next, associated) => {
+          committedKeys.push(id);
+          return baseVault.applyUpdate(id, next, associated);
+        },
+        deleteSession: (id) => baseVault.deleteSession(id),
+        getOpaqueRecord: async (key) => {
+          const result = await baseVault.getOpaqueRecord(key);
+          if (key === targetKey) {
+            triggered = true;
+            skippedConv = convSkipped;
+          }
+          return result;
+        },
+        putOpaqueRecord: (key, value) => baseVault.putOpaqueRecord(key, value),
+        wipe: () => baseVault.wipe(),
+        close: () => baseVault.close(),
+      };
+      const baseMailbox = fakeMessagingMailboxTransport({
+        node: ctx.node,
+        deviceId: ctx.storedB.deviceId,
+        nowMs: ctx.now,
+      });
+      const runtime = new E2eeSessionRuntime({
+        vault: spiedVault,
+        identity: ctx.storedB,
+        sendTransport: fakeMessagingSendTransport({
+          node: ctx.node,
+          actorId: ctx.bob,
+          deviceId: ctx.storedB.deviceId,
+          participantActorIds: [ctx.alice, ctx.bob],
+          nowMs: ctx.now,
+        }),
+        mailboxTransport: {
+          ...baseMailbox,
+          acknowledge: (ids) => {
+            acked.push(...ids);
+            return baseMailbox.acknowledge(ids);
+          },
+        },
+        nowMs: ctx.now,
+      });
+
+      const res = await runtime.pollMailbox({
+        countUnread: true,
+        skip: (cid) => cid === skippedConv,
+        onCommitted: (cid) => committed.push(cid),
+      });
+
+      expect(triggered).toBe(true);
+      expect(res.error).toBeUndefined();
+      expect(committedKeys.some((key) => key.startsWith(`${convSkipped}\u0000`))).toBe(false);
+      expect(committed).toEqual([convOther]);
+      expect(acked).toHaveLength(1);
+      expect(await loadInboundMessages(baseVault, convSkipped)).toEqual([]);
+      expect(await loadUnread(baseVault, convSkipped)).toBeUndefined();
+      expect(await loadUnread(baseVault, convOther)).toBe(1);
+      expect(ctx.node.mailboxesByDevice.get(ctx.storedB.deviceId)).toHaveLength(1);
+
+      // Foreground poll in reading mode still drains the untouched skipped envelope cleanly.
+      const fg = await runtime.pollMailbox({ conversationId: convSkipped, countUnread: false });
+      expect(fg.error).toBeUndefined();
+      expect(fg.rows).toEqual([
+        expect.objectContaining({ kind: 'message', body: `skip during ${phase}` }),
+      ]);
+      expect(await loadUnread(baseVault, convSkipped)).toBeUndefined();
+      expect(ctx.node.mailboxesByDevice.get(ctx.storedB.deviceId)).toEqual([]);
+    },
+  );
+
+  it('aborts or skips persistNotice without writing or ACKing if stopped()/skip() flips during prepareInboxNotice, and never quarantines or ACKs a conversation skipped mid-loadPeerRoster', async () => {
+    // 1. persistNotice: skip() flips during prepareInboxNotice (getOpaqueRecord on inboxNoticeKey).
+    const ctxNotice = await setupTwoParty('notice-fence');
+    const convNotice = 'conv-notice-fence';
+    const undisplayable: E2eeMailboxEnvelopeLike = {
+      ...sealInitialEnvelope({
+        sender: ctxNotice.storedA,
+        recipient: ctxNotice.storedB,
+        body: 'undisplayable body',
+        envelopeId: 'env-notice-fence',
+        conversationId: convNotice,
+        nowMs: ctxNotice.nowMs,
+      }),
+      frankingTag: { profile: '' },
+    };
+    ctxNotice.node.mailboxesByDevice.set(ctxNotice.storedB.deviceId, [undisplayable]);
+
+    let skipNotice = false;
+    let noticeWriteCount = 0;
+    const noticeAcked: string[] = [];
+    const baseNoticeVault = ctxNotice.vaultB;
+    const noticeVault: RatchetSessionVault = {
+      open: () => baseNoticeVault.open(),
+      listSessions: () => baseNoticeVault.listSessions(),
+      getSession: (id) => baseNoticeVault.getSession(id),
+      stageSend: (id, next) => baseNoticeVault.stageSend(id, next),
+      confirmSend: (id, succ) => baseNoticeVault.confirmSend(id, succ),
+      applyUpdate: (id, next, associated) => baseNoticeVault.applyUpdate(id, next, associated),
+      deleteSession: (id) => baseNoticeVault.deleteSession(id),
+      getOpaqueRecord: async (key) => {
+        const result = await baseNoticeVault.getOpaqueRecord(key);
+        if (key === inboxNoticeKey(convNotice)) {
+          skipNotice = true;
+        }
+        return result;
+      },
+      putOpaqueRecord: (key, value) => {
+        if (key === inboxNoticeKey(convNotice)) noticeWriteCount += 1;
+        return baseNoticeVault.putOpaqueRecord(key, value);
+      },
+      wipe: () => baseNoticeVault.wipe(),
+      close: () => baseNoticeVault.close(),
+    };
+    const baseNoticeMailbox = fakeMessagingMailboxTransport({
+      node: ctxNotice.node,
+      deviceId: ctxNotice.storedB.deviceId,
+      nowMs: ctxNotice.now,
+    });
+    const noticeRuntime = new E2eeSessionRuntime({
+      vault: noticeVault,
+      identity: ctxNotice.storedB,
+      sendTransport: fakeMessagingSendTransport({
+        node: ctxNotice.node,
+        actorId: ctxNotice.bob,
+        deviceId: ctxNotice.storedB.deviceId,
+        participantActorIds: [ctxNotice.alice, ctxNotice.bob],
+        nowMs: ctxNotice.now,
+      }),
+      mailboxTransport: {
+        ...baseNoticeMailbox,
+        acknowledge: (ids) => {
+          noticeAcked.push(...ids);
+          return baseNoticeMailbox.acknowledge(ids);
+        },
+      },
+      nowMs: ctxNotice.now,
+    });
+
+    const noticeRes = await noticeRuntime.pollMailbox({
+      countUnread: true,
+      skip: (cid) => skipNotice && cid === convNotice,
+    });
+    expect(skipNotice).toBe(true);
+    expect(noticeRes).toEqual({ rows: [] });
+    expect(noticeWriteCount).toBe(0);
+    expect(noticeAcked).toEqual([]);
+    expect(await loadInboxNotices(baseNoticeVault, convNotice)).toEqual([]);
+    expect(ctxNotice.node.mailboxesByDevice.get(ctxNotice.storedB.deviceId)).toHaveLength(1);
+
+    // 2. Mid-loadPeerRoster skip: a reused-prekey initial envelope that would throw in
+    // establishResponderSession (and otherwise be quarantined + ACKed) must NOT be quarantined,
+    // written, or ACKed if skip() flips true during loadPeerRoster.
+    const ctxRoster = await setupTwoParty('roster-fence');
+    const convFirst = 'conv-roster-first';
+    const convRace = 'conv-roster-race';
+    // Spend Bob's first one-time prekey in convFirst, then craft an initial envelope reusing it.
+    await ctxRoster.runtimeA.send(convFirst, 'spend prekey', 'req-spend-1');
+    const spent = await ctxRoster.runtimeB.pollMailbox({ conversationId: convFirst });
+    expect(spent.error).toBeUndefined();
+
+    const reusedPrekeyEnv = sealInitialEnvelope({
+      sender: ctxRoster.storedA,
+      recipient: ctxRoster.storedB,
+      body: 'reused prekey during roster load',
+      envelopeId: 'env-roster-reused',
+      conversationId: convRace,
+      nowMs: ctxRoster.nowMs,
+    });
+    ctxRoster.node.mailboxesByDevice.set(ctxRoster.storedB.deviceId, [reusedPrekeyEnv]);
+
+    let skipRace = false;
+    let rosterLoaded = false;
+    const raceAcked: string[] = [];
+    const baseRaceMailbox = fakeMessagingMailboxTransport({
+      node: ctxRoster.node,
+      deviceId: ctxRoster.storedB.deviceId,
+      nowMs: ctxRoster.now,
+    });
+    const reloadedBob = await loadStoredEnrollment(ctxRoster.vaultB, ctxRoster.nowMs);
+    if (reloadedBob === undefined) throw new Error('test setup: bob enrollment missing');
+    const raceRuntime = new E2eeSessionRuntime({
+      vault: ctxRoster.vaultB,
+      identity: reloadedBob.identity,
+      sendTransport: fakeMessagingSendTransport({
+        node: ctxRoster.node,
+        actorId: ctxRoster.bob,
+        deviceId: reloadedBob.identity.deviceId,
+        participantActorIds: [ctxRoster.alice, ctxRoster.bob],
+        nowMs: ctxRoster.now,
+      }),
+      mailboxTransport: {
+        ...baseRaceMailbox,
+        loadPeerRoster: async (actorId) => {
+          const roster = await baseRaceMailbox.loadPeerRoster(actorId);
+          rosterLoaded = true;
+          skipRace = true;
+          return roster;
+        },
+        acknowledge: (ids) => {
+          raceAcked.push(...ids);
+          return baseRaceMailbox.acknowledge(ids);
+        },
+      },
+      nowMs: ctxRoster.now,
+    });
+
+    const raceRes = await raceRuntime.pollMailbox({
+      countUnread: true,
+      skip: (cid) => skipRace && cid === convRace,
+    });
+    expect(rosterLoaded).toBe(true);
+    expect(raceRes).toEqual({ rows: [] });
+    expect(raceAcked).toEqual([]);
+    expect(await raceRuntime.listQuarantined(convRace)).toEqual([]);
+    expect(await loadInboxNotices(ctxRoster.vaultB, convRace)).toEqual([]);
+    expect(ctxRoster.node.mailboxesByDevice.get(reloadedBob.identity.deviceId)).toHaveLength(1);
   });
 });

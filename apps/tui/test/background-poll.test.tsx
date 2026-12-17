@@ -871,4 +871,168 @@ describe('TUI #403 background E2EE mailbox polling & durable unread', () => {
       process.off('unhandledRejection', onUnhandledRejection);
     }
   });
+
+  it('keeps sessionRef torn down and leaves no VaultE2eeSender open across intermediate renders during a slow deferred logout RPC', async () => {
+    const rejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      rejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    clearListCache();
+    const fake = createFakeApi();
+    const alice = fake.addUser({ handle: 'alice', password: 'x', displayName: 'Alice', bio: '' });
+    const bob = fake.addUser({ handle: 'bob', password: 'x', displayName: 'Bob', bio: '' });
+    fake.addPost(alice.id, 'Alice post during slow logout');
+
+    const aliceActor = makeActor({ id: alice.id, handle: 'alice', displayName: 'Alice' });
+    const bobActor = makeActor({ id: bob.id, handle: 'bob', displayName: 'Bob' });
+    const conv = makeConversation({
+      id: 'conv-slow-logout',
+      createdBy: bobActor,
+      securityMode: CONVERSATION_SECURITY_MODE.E2EE_V1,
+      unreadCount: 0,
+      members: [
+        makeConversationMember({ actor: aliceActor }),
+        makeConversationMember({ actor: bobActor }),
+      ],
+    });
+
+    let logoutStarted = false;
+    let resolveLogout: (() => void) | undefined;
+    let unreadCountRequests = 0;
+    const api: PatchesApi = {
+      ...fake.api,
+      close: () => fake.api.close(),
+      listConversations: () =>
+        Promise.resolve(create(ListConversationsResponseSchema, { conversations: [conv] })),
+      getUnreadCount: (request, accessToken) => {
+        unreadCountRequests += 1;
+        return fake.api.getUnreadCount(request, accessToken);
+      },
+      logout: () => {
+        logoutStarted = true;
+        return new Promise((resolve) => {
+          resolveLogout = () => {
+            resolve({ $typeName: 'patches.v1.LogoutResponse' });
+          };
+        });
+      },
+    };
+
+    let createdSenders = 0;
+    let openSenders = 0;
+    let alicePollOpts: BackgroundPollOptions | undefined;
+    let resolveAliceInFlight: ((result: BackgroundPollResult) => void) | undefined;
+    const aliceHandles: ControlledSenderHandle[] = [];
+
+    const rendered = renderInWindow(
+      <App
+        api={api}
+        credentialStore={new MemoryCredentialStore()}
+        draftStore={new MemoryDraftStore()}
+        env={{}}
+        pageDraftStore={new MemoryPageDraftStore()}
+        preferenceStore={new MemoryPreferenceStore()}
+        savedViewsStore={new MemorySavedViewsStore()}
+        backgroundMailPollMs={25}
+        e2eeSenderFactory={() => {
+          createdSenders += 1;
+          openSenders += 1;
+          let closed = false;
+          const handle = createControlledSender({
+            deviceId: `dev-slow-logout-${String(createdSenders)}`,
+            pollBackgroundImpl: (opts) => {
+              alicePollOpts = opts;
+              return new Promise<BackgroundPollResult>((resolve) => {
+                resolveAliceInFlight = resolve;
+              });
+            },
+          });
+          aliceHandles.push(handle);
+          return {
+            ...handle.sender,
+            close: () => {
+              handle.sender.close();
+              if (!closed) {
+                closed = true;
+                openSenders -= 1;
+              }
+            },
+          };
+        }}
+      />,
+      140,
+      40,
+    );
+    try {
+      const { press } = rendered;
+
+      await loginAs(press, rendered.lastFrame, 'alice');
+      await waitForCondition(
+        () => alicePollOpts !== undefined,
+        'alice in-flight background poll to start',
+      );
+      expect(createdSenders).toBe(1);
+      expect(openSenders).toBe(1);
+      expect(alicePollOpts?.stopped()).toBe(false);
+
+      // Start slow deferred logout from Accounts screen (`L` -> `x`).
+      press('L');
+      await expectFrame(rendered.lastFrame, 'x log out');
+      press('x');
+      await waitForCondition(() => logoutStarted, 'deferred api.logout RPC to start');
+
+      // Teardown happened synchronously before `await sessionManager.logout()`.
+      expect(openSenders).toBe(0);
+      expect(alicePollOpts?.stopped()).toBe(true);
+
+      // Force intermediate renders and attempt DM navigation while `api.logout` is still pending:
+      // neither `sessionRef` nor any `VaultE2eeSender` may be restored or re-opened.
+      press('P');
+      press('~');
+      press(CTRL_R);
+      press(CTRL_D);
+      press('g');
+      await flush(30);
+      press('d');
+      await flush(60);
+
+      expect(alicePollOpts?.stopped()).toBe(true);
+      expect(createdSenders).toBe(1);
+      expect(openSenders).toBe(0);
+
+      // An in-flight background poll attempting to commit/fault/resolve during pending logout
+      // must NOT update state, request unread refresh, or schedule a follow-up poll.
+      const unreadCallsBeforeLateResolve = unreadCountRequests;
+      aliceHandles[0]?.setFault('corrupt');
+      alicePollOpts?.onCommitted?.('conv-slow-logout');
+      resolveAliceInFlight?.({
+        committedConversationIds: ['conv-slow-logout'],
+        error: 'late error during logout',
+      });
+      await flush(80);
+
+      expect(alicePollOpts?.stopped()).toBe(true);
+      expect(aliceHandles[0]?.pollBackground).toHaveBeenCalledTimes(1);
+      expect(unreadCountRequests).toBe(unreadCallsBeforeLateResolve);
+      expect(createdSenders).toBe(1);
+      expect(openSenders).toBe(0);
+
+      // Complete the deferred `api.logout` RPC -> settles on logged-out guest root with 0 open senders.
+      resolveLogout?.();
+      await expectFrame(rendered.lastFrame, 'Reading as a guest');
+      await flush(60);
+
+      expect(createdSenders).toBe(1);
+      expect(openSenders).toBe(0);
+      expect(alicePollOpts?.stopped()).toBe(true);
+      expect(rejections).toEqual([]);
+    } finally {
+      resolveLogout?.();
+      resolveAliceInFlight?.({ committedConversationIds: [] });
+      rendered.unmount();
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  });
 });
