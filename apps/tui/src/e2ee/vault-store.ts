@@ -66,9 +66,14 @@ export interface RatchetVaultStore {
    * state derived from the staged one (e.g. a receive that happened in between).
    */
   confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void>;
-  /** Plain durable update (session creation, receive-side advance). Throws if a
-   * staged send is pending — resolve it with `confirmRecord` first. */
-  updateRecord(sessionId: string, next: Uint8Array): Promise<void>;
+  /** Plain durable update (session creation, receive-side advance), optionally committing
+   * associated opaque records in the same vault generation. Throws if a staged send is
+   * pending on `sessionId` or any associated key — resolve it with `confirmRecord` first. */
+  updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void>;
   /** Removes a session (resync/recovery path). */
   deleteRecord(sessionId: string): Promise<void>;
   /** Explicit local wipe: destroys the key, the anchor, and every on-disk artifact. */
@@ -119,6 +124,27 @@ function withRecord(
   const next = new Map(sessions);
   next.set(sessionId, build(record));
   return next;
+}
+
+/** Applies a live update to `sessionId` together with any associated opaque records in one
+ * candidate map, rejecting self-collision or pending staged sends before any commit runs. */
+function applyMultiUpdate(
+  sessions: ReadonlyMap<string, VaultSessionRecord>,
+  sessionId: string,
+  next: Uint8Array,
+  associated?: ReadonlyMap<string, Uint8Array>,
+): Map<string, VaultSessionRecord> {
+  if (associated?.has(sessionId) === true) {
+    throw new VaultTransactionError('Associated records cannot replace the ratchet record.');
+  }
+  const updated = new Map(sessions);
+  for (const [key, value] of [[sessionId, next] as const, ...(associated ?? [])]) {
+    if (updated.get(key)?.staged !== undefined) {
+      throw new VaultTransactionError('Confirm the pending staged send before updating.');
+    }
+    updated.set(key, { live: value.slice(), staged: undefined });
+  }
+  return updated;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,22 +221,13 @@ export class MemoryVaultStore implements RatchetVaultStore {
     );
   }
 
-  async updateRecord(sessionId: string, next: Uint8Array): Promise<void> {
+  async updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
     this.assertUsable();
-    if (!this.sessions.has(sessionId)) {
-      const created = new Map(this.sessions);
-      created.set(sessionId, { live: next.slice(), staged: undefined });
-      await this.commit(created);
-      return;
-    }
-    await this.commit(
-      withRecord(this.sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
-          throw new VaultTransactionError('Confirm the pending staged send before updating.');
-        }
-        return { live: next.slice(), staged: undefined };
-      }),
-    );
+    await this.commit(applyMultiUpdate(this.sessions, sessionId, next, associated));
   }
 
   async deleteRecord(sessionId: string): Promise<void> {
@@ -453,6 +470,7 @@ export class FileVaultStore implements RatchetVaultStore {
       await this.operations.rename(temporary, this.path);
       await this.operations.syncDirectory(directory);
     } catch (error) {
+      zeroizeEvicted(sessions, state.sessions);
       await this.operations.rm(temporary, { force: true });
       throw error;
     }
@@ -494,22 +512,13 @@ export class FileVaultStore implements RatchetVaultStore {
     );
   }
 
-  async updateRecord(sessionId: string, next: Uint8Array): Promise<void> {
+  async updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
     const state = this.assertUsable();
-    if (!state.sessions.has(sessionId)) {
-      const created = new Map(state.sessions);
-      created.set(sessionId, { live: next.slice(), staged: undefined });
-      await this.commit(created);
-      return;
-    }
-    await this.commit(
-      withRecord(state.sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
-          throw new VaultTransactionError('Confirm the pending staged send before updating.');
-        }
-        return { live: next.slice(), staged: undefined };
-      }),
-    );
+    await this.commit(applyMultiUpdate(state.sessions, sessionId, next, associated));
   }
 
   async deleteRecord(sessionId: string): Promise<void> {

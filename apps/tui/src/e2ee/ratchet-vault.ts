@@ -48,8 +48,13 @@ export interface RatchetSessionVault {
   stageSend(sessionId: string, next: DoubleRatchetState): Promise<void>;
   /** Promotes the staged send (optionally through a successor derived from it). */
   confirmSend(sessionId: string, successor?: DoubleRatchetState): Promise<void>;
-  /** Session creation or receive-side advance; forbidden while a send is staged. */
-  applyUpdate(sessionId: string, next: DoubleRatchetState): Promise<void>;
+  /** Session creation or receive-side advance; forbidden while a send is staged.
+   * Optionally commits associated opaque records in the same vault generation. */
+  applyUpdate(
+    sessionId: string,
+    next: DoubleRatchetState,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void>;
   /** Drops one session's state — the local half of the resync/recovery path. */
   deleteSession(sessionId: string): Promise<void>;
   /**
@@ -97,9 +102,13 @@ export class TypedRatchetVault implements RatchetSessionVault {
     if (successor !== undefined) disposeRatchetState(successor);
   }
 
-  async applyUpdate(sessionId: string, next: DoubleRatchetState): Promise<void> {
+  async applyUpdate(
+    sessionId: string,
+    next: DoubleRatchetState,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
     const encoded = encodeRatchetState(next);
-    await this.store.updateRecord(sessionId, encoded);
+    await this.store.updateRecord(sessionId, encoded, associated);
     disposeRatchetState(next);
   }
 

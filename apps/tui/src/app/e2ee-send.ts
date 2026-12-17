@@ -22,20 +22,26 @@
  */
 import { randomUUID } from 'node:crypto';
 
-import type { E2eeMailboxTransport, E2eeSendTransport, InboxMessageRow } from '../e2ee/runtime.js';
+import type {
+  E2eeMailboxTransport,
+  E2eeSendTransport,
+  InboxMessageRow,
+  InboxRow,
+} from '../e2ee/runtime.js';
 import { E2eeNotEnrolledError } from '../e2ee/runtime.js';
 import {
   inboundMessageRow,
-  inboundMessagesToRecords,
   loadInboundMessages,
-  recordInboundMessages,
+  type InboundMessageRecord,
 } from '../e2ee/inbound-messages.js';
-import { clearUnread, loadUnread, setUnread } from '../e2ee/conversation-unread.js';
+import { loadInboxNotices } from '../e2ee/inbox-notices.js';
+import { clearUnread, loadUnread } from '../e2ee/conversation-unread.js';
 import {
   loadOwnMessages,
   mergeOwnMessages,
   ownMessageRow,
   recordOwnMessage,
+  type OwnMessageRecord,
 } from '../e2ee/own-messages.js';
 import {
   acceptPeerIdentityReset,
@@ -512,34 +518,31 @@ export function createVaultE2eeSender(options: CreateVaultE2eeSenderOptions): Va
       opts?: { readonly reading?: boolean },
     ): Promise<E2eeSessionRuntimePollResult> {
       const active = await ensureRuntime();
+      // `E2eeSessionRuntime.pollMailbox` durably commits each envelope's ratchet advance,
+      // session index, received message/notice, and (when `reading === false`) unread bump
+      // atomically in one vault generation BEFORE acknowledging the mailbox (issue #403).
       const result = await active.pollMailbox({
         ...(conversationId === undefined ? {} : { conversationId }),
+        countUnread: opts?.reading === false,
       });
       if (conversationId === undefined) return result;
       const store = await ensureOpen();
-      const own = await loadOwnMessages(store, conversationId);
-      // Durable copy of what this device received: the drain has already acknowledged
-      // these envelopes, so persisting before they can be dropped is what stops a
-      // received message from disappearing, and a thread that reopens after a restart
-      // re-reads it from the vault (issue #352).
-      if (result.rows.length > 0) {
-        const inbound = inboundMessagesToRecords(result.rows);
-        if (inbound.length > 0) {
-          if (opts?.reading === false) {
-            // Messages drained for a conversation the viewer is not currently reading are
-            // unread on this device; the durable count is what survives a reload (#383).
-            const known = new Set(
-              (await loadInboundMessages(store, conversationId)).map((r) => r.id),
-            );
-            const fresh = inbound.filter((record) => !known.has(record.id)).length;
-            const prior = (await loadUnread(store, conversationId)) ?? 0;
-            if (fresh > 0) await setUnread(store, conversationId, prior + fresh);
-          }
-          await recordInboundMessages(store, conversationId, inbound);
-        }
+      let own: readonly OwnMessageRecord[];
+      let inboundRecords: readonly InboundMessageRecord[];
+      let notices: readonly InboxRow[];
+      try {
+        own = await loadOwnMessages(store, conversationId);
+        inboundRecords = await loadInboundMessages(store, conversationId);
+        notices = await loadInboxNotices(store, conversationId);
+      } catch (error) {
+        noteFault(error);
+        throw error;
       }
-      const inboundRecords = await loadInboundMessages(store, conversationId);
-      const all = [...inboundRecords.map(inboundMessageRow), ...result.rows];
+      const all: readonly InboxRow[] = [
+        ...inboundRecords.map(inboundMessageRow),
+        ...notices,
+        ...result.rows,
+      ];
       const seen = new Set<string>();
       const drained = all.filter((row) => {
         if (seen.has(row.id)) return false;

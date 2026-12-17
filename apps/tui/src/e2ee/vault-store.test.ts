@@ -81,6 +81,53 @@ describe('FileVaultStore basics', () => {
     third.close();
   });
 
+  it('commits a primary record and associated opaque records atomically in one generation', async () => {
+    const h = harness();
+    const first = await h.open();
+    const metaA = new Uint8Array([1, 2, 3]);
+    const metaB = new Uint8Array([4, 5, 6]);
+    await first.updateRecord(
+      's1',
+      RECORD_A,
+      new Map([
+        ['\0meta-a', metaA],
+        ['\0meta-b', metaB],
+      ]),
+    );
+    first.close();
+
+    const reopened = h.store();
+    const info = await reopened.open();
+    expect(info.generation).toBe(1);
+    expect(await reopened.getRecord('s1')).toEqual(RECORD_A);
+    expect(await reopened.getRecord('\0meta-a')).toEqual(metaA);
+    expect(await reopened.getRecord('\0meta-b')).toEqual(metaB);
+    reopened.close();
+  });
+
+  it('rejects self-collision and pending staged keys on multi-record updateRecord without mutating anything', async () => {
+    const h = harness();
+    const store = await h.open();
+    await store.updateRecord('s1', RECORD_A);
+    await store.updateRecord('s2', RECORD_B);
+    await store.stageRecord('s2', RECORD_C);
+
+    await expect(
+      store.updateRecord('s1', RECORD_B, new Map([['s1', RECORD_C]])),
+    ).rejects.toBeInstanceOf(VaultTransactionError);
+    await expect(
+      store.updateRecord('s1', RECORD_B, new Map([['s2', RECORD_C]])),
+    ).rejects.toBeInstanceOf(VaultTransactionError);
+    await expect(
+      store.updateRecord('s2', RECORD_B, new Map([['\0meta', new Uint8Array([9])]])),
+    ).rejects.toBeInstanceOf(VaultTransactionError);
+
+    expect(await store.getRecord('s1')).toEqual(RECORD_A);
+    expect(await store.getRecord('s2')).toEqual(RECORD_B);
+    expect(await store.getRecord('\0meta')).toBeUndefined();
+    store.close();
+  });
+
   it('writes the vault owner-only, with no plaintext state or session ids on disk', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'patches-vault-'));
     try {
@@ -208,6 +255,38 @@ describe('FileVaultStore crash windows', () => {
 
     const reopened = await h.open();
     expect(await reopened.getRecord('s1')).toEqual(RECORD_A);
+    reopened.close();
+  });
+
+  it('a crash before rename during a multi-record update rolls back both primary and associated records', async () => {
+    const h = harness();
+    const store = await h.open();
+    const beforeMeta = new Uint8Array([10]);
+    const afterMeta = new Uint8Array([20]);
+    await store.updateRecord('s1', RECORD_A, new Map([['\0meta', beforeMeta]]));
+
+    h.fs.crashAt = 'rename';
+    await expect(
+      store.updateRecord(
+        's1',
+        RECORD_B,
+        new Map([
+          ['\0meta', afterMeta],
+          ['\0added', new Uint8Array([30])],
+        ]),
+      ),
+    ).rejects.toThrow();
+
+    // Neither in-memory state nor on-disk state mutated on the failed commit.
+    expect(await store.getRecord('s1')).toEqual(RECORD_A);
+    expect(await store.getRecord('\0meta')).toEqual(beforeMeta);
+    expect(await store.getRecord('\0added')).toBeUndefined();
+    store.close();
+
+    const reopened = await h.open();
+    expect(await reopened.getRecord('s1')).toEqual(RECORD_A);
+    expect(await reopened.getRecord('\0meta')).toEqual(beforeMeta);
+    expect(await reopened.getRecord('\0added')).toBeUndefined();
     reopened.close();
   });
 });
@@ -343,5 +422,24 @@ describe('MemoryVaultStore', () => {
     await store.open();
     store.close();
     await expect(store.listSessions()).rejects.toBeInstanceOf(VaultTransactionError);
+  });
+
+  it('supports atomic multi-record updateRecord and enforces collision/staged rules', async () => {
+    const store = new MemoryVaultStore();
+    await store.open();
+    await store.updateRecord('s1', RECORD_A, new Map([['\0meta', new Uint8Array([1, 2])]]));
+    expect(await store.getRecord('s1')).toEqual(RECORD_A);
+    expect(await store.getRecord('\0meta')).toEqual(new Uint8Array([1, 2]));
+
+    await expect(
+      store.updateRecord('s1', RECORD_B, new Map([['s1', RECORD_C]])),
+    ).rejects.toBeInstanceOf(VaultTransactionError);
+
+    await store.stageRecord('s1', RECORD_B);
+    await expect(
+      store.updateRecord('s2', RECORD_C, new Map([['s1', RECORD_C]])),
+    ).rejects.toBeInstanceOf(VaultTransactionError);
+    expect(await store.getRecord('s2')).toBeUndefined();
+    store.close();
   });
 });

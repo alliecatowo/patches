@@ -9,8 +9,10 @@ import { describe, expect, it } from 'vitest';
 import { createRatchetSessionVault } from './ratchet-vault.js';
 import {
   INBOUND_MESSAGE_RETENTION,
+  encodeInboundMessages,
   inboundMessageRow,
   inboundMessagesToRecords,
+  inboundRecordKey,
   loadInboundMessages,
   mergeInboundMessages,
   recordInboundMessages,
@@ -152,5 +154,69 @@ describe('inbound-message vault store', () => {
         sentByViewer: false,
       },
     ]);
+  });
+
+  it('keeps v1 encoding for peer-only records and round-trips v2 own-device echoes across restart', async () => {
+    const peerOnlyBytes = encodeInboundMessages([
+      { id: 'env-1', senderLabel: '@peer', body: 'peer msg' },
+    ]);
+    expect(peerOnlyBytes[0]).toBe(1);
+
+    const mixedRecords = [
+      { id: 'env-1', senderLabel: '@peer', body: 'peer msg' },
+      { id: 'env-2', senderLabel: 'you', body: 'from my other device', sentByViewer: true },
+    ] as const;
+    const mixedBytes = encodeInboundMessages(mixedRecords);
+    expect(mixedBytes[0]).toBe(2);
+
+    const fs = new MemoryVaultFs();
+    const keyring = fakeKeyring();
+    const first = durableVault(fs, keyring);
+    const vault = await first.open();
+    await vault.open();
+    await vault.putOpaqueRecord(inboundRecordKey('conv-echo'), mixedBytes);
+    vault.close();
+
+    const second = durableVault(fs, keyring);
+    const reopened = await second.open();
+    await reopened.open();
+    const loaded = await loadInboundMessages(reopened, 'conv-echo');
+    reopened.close();
+
+    expect(loaded).toEqual([
+      { id: 'env-1', senderLabel: '@peer', body: 'peer msg' },
+      { id: 'env-2', senderLabel: 'you', body: 'from my other device', sentByViewer: true },
+    ]);
+    expect(loaded.map(inboundMessageRow)).toEqual([
+      {
+        kind: 'message',
+        id: 'env-1',
+        senderLabel: '@peer',
+        body: 'peer msg',
+        sentByViewer: false,
+      },
+      {
+        kind: 'message',
+        id: 'env-2',
+        senderLabel: 'you',
+        body: 'from my other device',
+        sentByViewer: true,
+      },
+    ]);
+  });
+
+  it('fails closed on a v2 record with an invalid sentByViewer flag byte', async () => {
+    const vault = memoryVault();
+    const encoded = encodeInboundMessages([
+      { id: 'env-1', senderLabel: 'you', body: 'echo', sentByViewer: true },
+    ]);
+    const corrupted = Uint8Array.from(encoded);
+    // Final byte is the u8 sentByViewer flag for the sole record.
+    corrupted[corrupted.length - 1] = 2;
+    await vault.putOpaqueRecord(inboundRecordKey('conv-corrupt-flag'), corrupted);
+
+    await expect(loadInboundMessages(vault, 'conv-corrupt-flag')).rejects.toBeInstanceOf(
+      VaultCorruptionError,
+    );
   });
 });

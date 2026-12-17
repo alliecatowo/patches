@@ -10,26 +10,49 @@
  * `E2eeSessionRuntime` public API `two-device-interop.test.ts` uses, so every handshake here
  * runs the real X3DH/Double Ratchet code, not a stand-in.
  */
-import { commitFranking, createFrankingOpeningKey, sealDeviceEnvelope } from '@patches/crypto';
-import { E2EE_FRANKING_PROFILE_V1 } from '@patches/domain';
+import {
+  commitFranking,
+  createFrankingOpeningKey,
+  sealDeviceEnvelope,
+  sha256Hash,
+} from '@patches/crypto';
+import { E2EE_FRANKING_PROFILE_V1, encodeControlEnvelope } from '@patches/domain';
 import { describe, expect, it } from 'vitest';
 
+import { loadUnread } from './conversation-unread.js';
+import { approveLinkOffer, beginDeviceLinkOffer, pollLinkedEnrollment } from './device-link.js';
 import { ENROLLMENT_RECORD_KEY, enrollThisDevice, loadStoredEnrollment } from './enrollment.js';
+import { buildHistoryTransfer } from './history-transfer.js';
+import { loadInboundMessages } from './inbound-messages.js';
+import { loadInboxNotices } from './inbox-notices.js';
 import { selfPrekeyBundle, type LocalDeviceIdentity } from './local-identity.js';
 import { E2eeSessionRuntime } from './runtime-session.js';
-import { encodeChatPlaintext, sessionIdFor, type E2eeMailboxEnvelopeLike } from './runtime.js';
+import {
+  E2EE_RECEIVE_UNAVAILABLE_COPY,
+  encodeChatPlaintext,
+  encodeControlPlaintext,
+  encodeHistoryPlaintext,
+  sessionIdFor,
+  type E2eeMailboxEnvelopeLike,
+} from './runtime.js';
 import { loadSessionIndex } from './session-index.js';
 import { primarySessionKey } from './test-support.js';
 import { TypedRatchetVault, type RatchetSessionVault } from './ratchet-vault.js';
 import { establishInitiatorSession, withInitialFraming } from './session-setup.js';
 import {
+  MemoryVaultFs,
+  SimulatedCrash,
+  TEST_ACCOUNT,
   createFakeE2eeNode,
+  fakeKeyring,
   fakeMessagingMailboxTransport,
   fakeMessagingSendTransport,
   fakeTransport,
   registerMessagingDevice,
 } from './test-support.js';
-import { MemoryVaultStore } from './vault-store.js';
+import type { VaultFileHandle, VaultFileOperations } from './vault-file-operations.js';
+import { KeyringVaultKeyProvider } from './vault-key-providers.js';
+import { FileVaultStore, MemoryVaultStore } from './vault-store.js';
 
 /** Seals a real initial (X3DH-carrying) envelope from `sender` to `recipient`, binding one
  * fixed `oneTimePreKeys[0]` bundle from `recipient` regardless of what the fake node's own
@@ -112,9 +135,9 @@ function withPersistenceOrderSpy(vault: RatchetSessionVault): {
     getSession: (sessionId) => vault.getSession(sessionId),
     stageSend: (sessionId, next) => vault.stageSend(sessionId, next),
     confirmSend: (sessionId, successor) => vault.confirmSend(sessionId, successor),
-    applyUpdate: (sessionId, next) => {
+    applyUpdate: (sessionId, next, associated) => {
       order.push(`applyUpdate:${sessionId}`);
-      return vault.applyUpdate(sessionId, next);
+      return vault.applyUpdate(sessionId, next, associated);
     },
     deleteSession: (sessionId) => vault.deleteSession(sessionId),
     getOpaqueRecord: (key) => vault.getOpaqueRecord(key),
@@ -445,7 +468,7 @@ describe('E2eeSessionRuntime — send fan-out failure cleanup (audit H8)', () =>
       listSessions: () => vault.listSessions(),
       getSession: (id) => vault.getSession(id),
       confirmSend: (id, successor) => vault.confirmSend(id, successor),
-      applyUpdate: (id, next) => vault.applyUpdate(id, next),
+      applyUpdate: (id, next, associated) => vault.applyUpdate(id, next, associated),
       deleteSession: (id) => vault.deleteSession(id),
       getOpaqueRecord: (key) => vault.getOpaqueRecord(key),
       putOpaqueRecord: (key, value) => vault.putOpaqueRecord(key, value),
@@ -476,7 +499,7 @@ describe('E2eeSessionRuntime — send fan-out failure cleanup (audit H8)', () =>
       getSession: (id) => vault.getSession(id),
       stageSend: (id, next) => vault.stageSend(id, next),
       confirmSend: () => Promise.reject(new Error('disk error')),
-      applyUpdate: (id, next) => vault.applyUpdate(id, next),
+      applyUpdate: (id, next, associated) => vault.applyUpdate(id, next, associated),
       deleteSession: (id) => vault.deleteSession(id),
       getOpaqueRecord: (key) => vault.getOpaqueRecord(key),
       putOpaqueRecord: (key, value) => vault.putOpaqueRecord(key, value),
@@ -486,4 +509,381 @@ describe('E2eeSessionRuntime — send fan-out failure cleanup (audit H8)', () =>
 
     await expect(runtimeA.send(conv, 'hello', 'req-h8-2')).resolves.toBeUndefined();
   });
+});
+
+const DURABLE_VAULT_PATH = '/vault/runtime-403.bin';
+
+class FaultingRuntimeVaultFs implements VaultFileOperations {
+  readonly base = new MemoryVaultFs();
+  vaultCommitAttempts = 0;
+  failOnCommit: number | undefined;
+  faultTriggered = false;
+
+  mkdir(path: string, _options: { recursive: true; mode: number }): Promise<unknown> {
+    return this.base.mkdir(path);
+  }
+  openWriteExclusive(path: string, mode: number): Promise<VaultFileHandle> {
+    return this.base.openWriteExclusive(path, mode);
+  }
+  readFile(path: string): Promise<Uint8Array> {
+    return this.base.readFile(path);
+  }
+  rename(from: string, to: string): Promise<void> {
+    if (to === DURABLE_VAULT_PATH) {
+      this.vaultCommitAttempts += 1;
+      if (this.failOnCommit === this.vaultCommitAttempts) {
+        this.faultTriggered = true;
+        this.failOnCommit = undefined;
+        return Promise.reject(new SimulatedCrash());
+      }
+    }
+    return this.base.rename(from, to);
+  }
+  readdir(path: string): Promise<string[]> {
+    return this.base.readdir(path);
+  }
+  rm(path: string, _options: { force: true }): Promise<void> {
+    return this.base.rm(path);
+  }
+  chmod(path: string, mode: number): Promise<void> {
+    return this.base.chmod(path, mode);
+  }
+  syncDirectory(_path: string): Promise<void> {
+    return this.base.syncDirectory();
+  }
+  isProcessAlive(pid: number): boolean {
+    return this.base.isProcessAlive(pid);
+  }
+}
+
+function sealInitialRawPlaintext(params: {
+  readonly sender: LocalDeviceIdentity;
+  readonly recipient: LocalDeviceIdentity;
+  readonly plaintext: Uint8Array;
+  readonly envelopeId: string;
+  readonly conversationId: string;
+  readonly nowMs: number;
+}): E2eeMailboxEnvelopeLike {
+  const recipientOneTime = params.recipient.oneTimePreKeys[0];
+  const established = establishInitiatorSession({
+    identity: params.sender,
+    peerBundle: selfPrekeyBundle(
+      params.recipient,
+      recipientOneTime === undefined
+        ? undefined
+        : { id: recipientOneTime.id, publicKey: recipientOneTime.keyPair.publicKey },
+      params.nowMs,
+    ),
+    peerRoster: params.recipient.ownRoster,
+    nowMs: params.nowMs,
+  });
+  const openingKey = createFrankingOpeningKey();
+  const context = {
+    frankingProfile: E2EE_FRANKING_PROFILE_V1,
+    conversationId: params.conversationId,
+    membershipEpoch: 1,
+    senderActorId: params.sender.actorId,
+    senderDeviceId: params.sender.deviceId,
+  };
+  const commitment = commitFranking(openingKey, context, params.plaintext);
+  const transition = sealDeviceEnvelope(established.state, {
+    context,
+    recipient: {
+      recipientActorId: params.recipient.actorId,
+      recipientDeviceId: params.recipient.deviceId,
+    },
+    logicalMessageId: params.envelopeId,
+    plaintext: params.plaintext,
+    openingKey,
+    commitment,
+  });
+  return {
+    envelopeId: params.envelopeId,
+    logicalMessageId: params.envelopeId,
+    conversationId: params.conversationId,
+    membershipEpoch: 1n,
+    senderActorId: params.sender.actorId,
+    senderDeviceId: params.sender.deviceId,
+    recipientDeviceId: params.recipient.deviceId,
+    encryptedHeader: withInitialFraming(established.setupPrefix, transition.output.encryptedHeader),
+    ciphertext: transition.output.ciphertext,
+    frankingCommitment: commitment,
+    frankingTag: { profile: E2EE_FRANKING_PROFILE_V1 },
+  };
+}
+
+describe('E2eeSessionRuntime — atomic durable receive before ACK (issue #403)', () => {
+  it.each([
+    'chat',
+    'own-echo',
+    'history',
+    'unverifiable',
+    'undisplayable',
+    'quarantined',
+    'control',
+  ] as const)(
+    'persists %s atomically before ACK, survives fault/reopen/retry, and stays idempotent on replay',
+    async (kind) => {
+      const nowMs = Date.UTC(2026, 7, 28);
+      const now = () => nowMs;
+      const node = createFakeE2eeNode();
+      const convId = `conv-403-${kind}`;
+      const senderActor = `sender-403-${kind}`;
+      const receiverActor = kind === 'own-echo' ? senderActor : `receiver-403-${kind}`;
+
+      const senderVault = await openVault();
+      const senderTransport = fakeTransport({ actorId: senderActor, node });
+      await enrollThisDevice({
+        actorId: senderActor,
+        transport: senderTransport,
+        vault: senderVault,
+        nowMs: now,
+      });
+      const initialSender = await loadStoredEnrollment(senderVault, nowMs);
+      if (initialSender === undefined) throw new Error('test setup: sender enrollment missing');
+
+      let senderIdentity = initialSender.identity;
+      let receiverIdentity: LocalDeviceIdentity;
+
+      if (kind === 'own-echo') {
+        const linkedVault = await openVault();
+        const linkedTransport = fakeTransport({ actorId: senderActor, node });
+        const offer = await beginDeviceLinkOffer({
+          actorId: senderActor,
+          transport: linkedTransport,
+          vault: linkedVault,
+          nowMs: now,
+        });
+        await approveLinkOffer({
+          actorId: senderActor,
+          linkId: offer.linkId,
+          transport: senderTransport,
+          vault: senderVault,
+          nowMs: now,
+        });
+        const linked = await pollLinkedEnrollment({
+          actorId: senderActor,
+          transport: linkedTransport,
+          vault: linkedVault,
+          nowMs: now,
+        });
+        expect(linked).toBe('enrolled');
+        const reloadedSender = await loadStoredEnrollment(senderVault, nowMs);
+        const storedReceiver = await loadStoredEnrollment(linkedVault, nowMs);
+        if (reloadedSender === undefined || storedReceiver === undefined) {
+          throw new Error('test setup: linked enrollments missing');
+        }
+        senderIdentity = reloadedSender.identity;
+        receiverIdentity = storedReceiver.identity;
+      } else {
+        const receiverSeedVault = await openVault();
+        await enrollThisDevice({
+          actorId: receiverActor,
+          transport: fakeTransport({ actorId: receiverActor, node }),
+          vault: receiverSeedVault,
+          nowMs: now,
+        });
+        const storedReceiver = await loadStoredEnrollment(receiverSeedVault, nowMs);
+        if (storedReceiver === undefined)
+          throw new Error('test setup: receiver enrollment missing');
+        receiverIdentity = storedReceiver.identity;
+      }
+      registerMessagingDevice(node, senderIdentity);
+      registerMessagingDevice(node, receiverIdentity);
+
+      const envelopeId = `env-403-${kind}`;
+      let envelope: E2eeMailboxEnvelopeLike;
+      if (kind === 'history') {
+        const record = buildHistoryTransfer({
+          conversationId: convId,
+          fromActorId: senderIdentity.actorId,
+          fromDeviceId: senderIdentity.deviceId,
+          entries: [
+            {
+              conversationId: convId,
+              logicalMessageId: 'hist-1',
+              senderActorId: senderIdentity.actorId,
+              senderDeviceId: senderIdentity.deviceId,
+              membershipEpoch: 1n,
+              acceptedAtMs: nowMs - 1_000,
+              plaintext: new TextEncoder().encode('synthetic transferred line'),
+            },
+          ],
+        });
+        envelope = sealInitialRawPlaintext({
+          sender: senderIdentity,
+          recipient: receiverIdentity,
+          plaintext: encodeHistoryPlaintext(record.recordBytes),
+          envelopeId,
+          conversationId: convId,
+          nowMs,
+        });
+      } else if (kind === 'control') {
+        const built = encodeControlEnvelope(
+          { type: 'TYPING_START', createdAtMs: nowMs },
+          { digest: sha256Hash },
+        );
+        envelope = sealInitialRawPlaintext({
+          sender: senderIdentity,
+          recipient: receiverIdentity,
+          plaintext: encodeControlPlaintext(built.envelopeBytes),
+          envelopeId,
+          conversationId: convId,
+          nowMs,
+        });
+      } else {
+        const base = sealInitialRawPlaintext({
+          sender: senderIdentity,
+          recipient: receiverIdentity,
+          plaintext: encodeChatPlaintext('synthetic payload'),
+          envelopeId,
+          conversationId: convId,
+          nowMs,
+        });
+        if (kind === 'unverifiable') {
+          const tamperedCommitment = Uint8Array.from(base.frankingCommitment);
+          tamperedCommitment[0] = (tamperedCommitment[0] ?? 0) ^ 0xff;
+          envelope = { ...base, frankingCommitment: tamperedCommitment };
+        } else if (kind === 'undisplayable') {
+          envelope = { ...base, frankingTag: { profile: '' } };
+        } else if (kind === 'quarantined') {
+          envelope = { ...base, membershipEpoch: 0x1_0000_0000n };
+        } else {
+          envelope = base;
+        }
+      }
+
+      const fs = new FaultingRuntimeVaultFs();
+      const keyring = fakeKeyring();
+      const acked: string[] = [];
+      const openDurable = async () => {
+        const store = new FileVaultStore({
+          provider: new KeyringVaultKeyProvider({
+            account: TEST_ACCOUNT,
+            keyring: keyring.keyring,
+          }),
+          account: TEST_ACCOUNT,
+          path: DURABLE_VAULT_PATH,
+          fileOperations: fs,
+        });
+        await store.open();
+        const vault = new TypedRatchetVault(store);
+        const baseMailbox = fakeMessagingMailboxTransport({
+          node,
+          deviceId: receiverIdentity.deviceId,
+          nowMs: now,
+        });
+        const runtime = new E2eeSessionRuntime({
+          vault,
+          identity: receiverIdentity,
+          sendTransport: fakeMessagingSendTransport({
+            node,
+            actorId: receiverActor,
+            deviceId: receiverIdentity.deviceId,
+            participantActorIds:
+              senderActor === receiverActor ? [senderActor] : [senderActor, receiverActor],
+            nowMs: now,
+          }),
+          mailboxTransport: {
+            ...baseMailbox,
+            acknowledge: (ids) => {
+              acked.push(...ids);
+              return baseMailbox.acknowledge(ids);
+            },
+          },
+          nowMs: now,
+        });
+        return { vault, runtime };
+      };
+
+      node.mailboxesByDevice.set(receiverIdentity.deviceId, [envelope]);
+      fs.failOnCommit = 1;
+
+      const failed = await openDurable();
+      const failedPoll = await failed.runtime.pollMailbox({ countUnread: true });
+      failed.vault.close();
+
+      expect(fs.faultTriggered).toBe(true);
+      expect(failedPoll).toEqual({ rows: [], error: E2EE_RECEIVE_UNAVAILABLE_COPY });
+      expect(acked).toEqual([]);
+
+      // Reopen fresh vault: nothing was committed before the failed write.
+      const retry = await openDurable();
+      expect(await retry.vault.listSessions()).toEqual([]);
+      expect(await loadInboundMessages(retry.vault, convId)).toEqual([]);
+      expect(await loadInboxNotices(retry.vault, convId)).toEqual([]);
+      expect(await loadUnread(retry.vault, convId)).toBeUndefined();
+
+      const okPoll = await retry.runtime.pollMailbox({ countUnread: true });
+      retry.vault.close();
+
+      expect(okPoll.error).toBeUndefined();
+      expect(acked).toEqual([envelopeId]);
+      if (kind === 'control') {
+        expect(okPoll.rows).toEqual([]);
+        expect(okPoll.controls).toHaveLength(1);
+        expect(okPoll.controls?.[0]?.type).toBe('TYPING_START');
+      } else {
+        expect(okPoll.rows).toHaveLength(1);
+      }
+
+      // Reopen again and verify exact durable vault contents.
+      const verifyDurable = async (): Promise<void> => {
+        const reopened = await openDurable();
+        try {
+          const inbound = await loadInboundMessages(reopened.vault, convId);
+          const notices = await loadInboxNotices(reopened.vault, convId);
+          const unread = await loadUnread(reopened.vault, convId);
+
+          if (kind === 'chat') {
+            expect(inbound).toEqual([
+              { id: envelopeId, senderLabel: `@${senderActor}`, body: 'synthetic payload' },
+            ]);
+            expect(notices).toEqual([]);
+            expect(unread).toBe(1);
+          } else if (kind === 'own-echo') {
+            expect(inbound).toEqual([
+              {
+                id: envelopeId,
+                senderLabel: 'you',
+                body: 'synthetic payload',
+                sentByViewer: true,
+              },
+            ]);
+            expect(notices).toEqual([]);
+            expect(unread).toBeUndefined();
+          } else if (kind === 'control') {
+            expect(inbound).toEqual([]);
+            expect(notices).toEqual([]);
+            expect(unread).toBeUndefined();
+            expect(
+              await primarySessionKey(
+                reopened.vault,
+                sessionIdFor(convId, senderActor, senderIdentity.deviceId),
+              ),
+            ).toBeTruthy();
+          } else {
+            expect(inbound).toEqual([]);
+            expect(unread).toBeUndefined();
+            expect(notices).toHaveLength(1);
+            expect(notices[0]?.kind).toBe(kind);
+            expect(notices[0]?.id).toBe(envelopeId);
+          }
+        } finally {
+          reopened.vault.close();
+        }
+      };
+
+      await verifyDurable();
+
+      // Simulate lost ACK: replay the exact same envelope, reopen, poll, and re-verify.
+      node.mailboxesByDevice.set(receiverIdentity.deviceId, [envelope]);
+      const replay = await openDurable();
+      const replayPoll = await replay.runtime.pollMailbox({ countUnread: true });
+      replay.vault.close();
+      expect(replayPoll.error).toBeUndefined();
+
+      await verifyDurable();
+    },
+  );
 });
