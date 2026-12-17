@@ -116,7 +116,8 @@ status).
 
 Keyboard shortcuts mirror the TUI (`apps/tui`): `j`/`k` move focus between posts in a
 timeline, `l` likes the focused post, `c` opens compose, `/` opens search, `?` toggles a help
-dialog. All are ignored while typing in a form field. Every own-post action (edit, delete, pin/
+dialog. Compose and search shortcuts pause while a modal is open. Press `?` again to close
+keyboard help. Shortcuts are ignored while typing in a form field. Every own-post action (edit, delete, pin/
 unpin, edit history) lives as a text button in `PostCard`'s action row rather than a shortcut,
 since it only applies to a subset of posts. Clicking a post card body or reply button opens its
 thread (`/p/:id`), which includes an inline reply composer.

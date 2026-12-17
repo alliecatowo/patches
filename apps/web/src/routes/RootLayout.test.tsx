@@ -23,10 +23,6 @@ vi.mock('../components/PrivacyNoticeBanner.js', () => ({
   PrivacyNoticeBanner: () => null,
 }));
 
-vi.mock('../hooks/useKeyboardShortcuts.js', () => ({
-  useKeyboardShortcuts: () => undefined,
-}));
-
 vi.mock('../hooks/useSession.js', () => ({
   useSession: mockUseSession,
 }));
@@ -38,11 +34,12 @@ vi.mock('./LandingRoute.js', () => ({
 }));
 
 const { RootLayout } = await import('./RootLayout.js');
+const { ReportRoute } = await import('./ReportRoute.js');
 
 function renderLayout(
   routeContent: ReactElement = <p>Route content</p>,
   initialPath = '/search',
-): ReturnType<typeof render> {
+): ReturnType<typeof render> & { router: ReturnType<typeof createMemoryRouter> } {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   // `createMemoryRouter`/`RouterProvider` (matching `router.tsx`'s real object-route
   // shape, see `LazyRouteBoundary.test.tsx`) — a plain `<Routes><Route path="*" .../>`
@@ -56,6 +53,7 @@ function renderLayout(
         element: <RootLayout />,
         children: [
           { index: true, element: routeContent },
+          { path: 'report', element: <ReportRoute /> },
           { path: '*', element: routeContent },
         ],
       },
@@ -67,7 +65,7 @@ function renderLayout(
       <RouterProvider router={router} />
     </QueryClientProvider>
   );
-  return render(tree);
+  return { ...render(tree), router };
 }
 
 function openMore(): HTMLElement {
@@ -78,10 +76,30 @@ function openMore(): HTMLElement {
   return screen.getByLabelText('More destinations');
 }
 
+function stubKeyboardHelpDialog(): HTMLDialogElement {
+  const dialog = document.querySelector('dialog');
+  if (dialog === null) throw new Error('Keyboard help dialog was not rendered');
+  // jsdom does not implement the native modal dialog methods.
+  Object.defineProperties(dialog, {
+    showModal: {
+      value: () => {
+        dialog.open = true;
+      },
+    },
+    close: {
+      value: () => {
+        dialog.open = false;
+      },
+    },
+  });
+  return dialog;
+}
+
 describe('RootLayout', () => {
   beforeEach(() => {
     vi.stubGlobal('__PATCHES_WEB_BUILT_AT__', '2026-08-22T00:00:00.000Z');
     vi.stubGlobal('__PATCHES_WEB_VERSION__', 'test');
+    mockUseSession.mockReturnValue(null);
   });
 
   afterEach(() => {
@@ -193,6 +211,58 @@ describe('RootLayout', () => {
   it('does not mount a persistent reporter chip — reporting lives in the fan-out and /report (B-112 follow-up)', () => {
     renderLayout();
     expect(screen.queryByRole('button', { name: 'Report an issue' })).toBeNull();
+  });
+
+  it('keeps an open report draft when app shortcuts are pressed', () => {
+    mockUseSession.mockReturnValue({
+      actor: { id: 'synthetic-actor', handle: 'synthetic' } as unknown as Actor,
+    });
+    mockGetUnreadCount.mockResolvedValue({ count: 0 });
+    const { router } = renderLayout(<p>Route content</p>, '/report');
+    const report = within(screen.getByRole('dialog', { name: 'Report an issue' }));
+    const description = report.getByRole('textbox');
+    const attach = report.getByRole('button', { name: 'Attach screenshot' });
+    const help = stubKeyboardHelpDialog();
+    fireEvent.change(description, { target: { value: 'Synthetic report draft' } });
+    attach.focus();
+    expect(attach).toHaveFocus();
+
+    fireEvent.keyDown(attach, { key: 'c' });
+    expect(router.state.location.pathname).toBe('/report');
+    fireEvent.keyDown(attach, { key: '/' });
+    expect(router.state.location.pathname).toBe('/report');
+    fireEvent.keyDown(attach, { key: '?' });
+    expect(help.open).toBe(false);
+    attach.blur();
+    fireEvent.keyDown(document.body, { key: 'c' });
+    expect(router.state.location.pathname).toBe('/report');
+    expect(description).toBeVisible();
+    expect(description).toHaveValue('Synthetic report draft');
+
+    fireEvent.click(report.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog', { name: 'Report an issue' })).toBeNull();
+    fireEvent.keyDown(document.body, { key: 'c' });
+    expect(router.state.location.pathname).toBe('/compose');
+    fireEvent.keyDown(document.body, { key: '/' });
+    expect(router.state.location.pathname).toBe('/search');
+  });
+
+  it('toggles native keyboard help and blocks navigation until it closes', () => {
+    const { router } = renderLayout(<p>Route content</p>, '/notifications');
+    const help = stubKeyboardHelpDialog();
+
+    fireEvent.keyDown(document.body, { key: '?' });
+    expect(help.open).toBe(true);
+    const close = within(help).getByRole('button', { name: 'Close' });
+    fireEvent.keyDown(close, { key: 'c' });
+    expect(router.state.location.pathname).toBe('/notifications');
+    fireEvent.keyDown(close, { key: '/' });
+    expect(router.state.location.pathname).toBe('/notifications');
+    fireEvent.keyDown(close, { key: '?' });
+    expect(help.open).toBe(false);
+
+    fireEvent.keyDown(document.body, { key: 'c' });
+    expect(router.state.location.pathname).toBe('/compose');
   });
 
   // P301: RootLayout state unrelated to routing (the "More" menu toggle here stands in

@@ -45,6 +45,10 @@ const DemoSetupGate = lazy(() => import('../components/DemoSetupGate.js'));
 
 const LANDING_ENABLED = (import.meta.env['VITE_PATCHES_LANDING'] as string | undefined) !== 'off';
 
+function hasOpenCustomModal(): boolean {
+  return document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+}
+
 /**
  * Signed-out visitors at `/` get the landing page, full-bleed without the app shell; everyone
  * else (and every other path) gets the app. The decision uses only local state, so it renders
@@ -101,10 +105,22 @@ function AppShell(): JSX.Element {
   // Sync the current actor's unread notification count with the optional PWA App Badging API.
   useAppBadge(unreadCount, session?.actor.id);
 
+  function navigateFromShortcut(path: string): void {
+    if (helpRef.current?.open || hasOpenCustomModal()) return;
+    void navigate(path);
+  }
+
   useKeyboardShortcuts({
-    c: () => void navigate('/compose'),
-    '/': () => void navigate('/search'),
-    '?': () => (helpRef.current?.open ? helpRef.current.close() : helpRef.current?.showModal()),
+    c: () => navigateFromShortcut('/compose'),
+    '/': () => navigateFromShortcut('/search'),
+    '?': () => {
+      const help = helpRef.current;
+      if (help?.open) {
+        help.close();
+      } else if (help && !hasOpenCustomModal()) {
+        help.showModal();
+      }
+    },
   });
 
   // P301: RootLayout re-renders on every unread-badge poll tick (WEB_UNREAD_BADGE_POLL_MS,
