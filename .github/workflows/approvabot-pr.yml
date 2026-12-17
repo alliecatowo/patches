@@ -1,7 +1,7 @@
 name: ApprovaBot PR review
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ['CI']
     types: [completed]
 
 permissions: {}
