@@ -2,10 +2,12 @@ import { FILTER_ACTION, FILTERED_BY_PROVENANCE } from '../api/wire/enums.js';
 import { fromDate } from '../api/wire/time.js';
 import type { Post } from '../api/wire/types.js';
 import { render } from 'ink-testing-library';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { stripSgr } from '../../test/ansi.js';
+import { setActiveTheme } from '../theme/index.js';
 import { PlainModeProvider } from '../theme/plain-mode.js';
+import { BUILT_IN_THEMES } from '../theme/themes/registry.js';
 import { measurePostRowHeight } from './post-height.js';
 import { PostRow } from './PostRow.js';
 import {
@@ -666,5 +668,152 @@ describe('PostRow labels (spec §200.3/§203)', () => {
       </PlainModeProvider>,
     );
     expect(stripSgr(lastFrame() ?? '')).toContain('[satire]');
+  });
+});
+
+const ESCAPE = 0x1b;
+
+/** Extracts every SGR parameter list (e.g. `'1'`, `'38;2;189;147;249'`) from a frame. */
+function sgrCodes(frame: string): string[] {
+  const codes: string[] = [];
+  let index = 0;
+  while (index < frame.length) {
+    if (frame.codePointAt(index) === ESCAPE && frame[index + 1] === '[') {
+      let scan = index + 2;
+      while (scan < frame.length) {
+        const ch = frame[scan];
+        if (ch === undefined || (ch !== ';' && (ch < '0' || ch > '9'))) break;
+        scan += 1;
+      }
+      if (frame[scan] === 'm') {
+        codes.push(frame.slice(index + 2, scan));
+        index = scan + 1;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return codes;
+}
+
+/** True when any SGR sequence emits a foreground/background colour code (30-49, 90-107). */
+function hasColorSgr(frame: string): boolean {
+  for (const sequence of sgrCodes(frame)) {
+    const params = sequence.split(';').map((part) => Number.parseInt(part, 10));
+    for (const code of params) {
+      if (Number.isNaN(code)) continue;
+      if (code === 38 || code === 48) return true;
+      if ((code >= 30 && code <= 49) || (code >= 90 && code <= 107)) return true;
+    }
+  }
+  return false;
+}
+
+describe('PostRow monochrome and NO_COLOR selection clarity', () => {
+  const originalNoColor = process.env.NO_COLOR;
+  const originalForceColor = process.env.FORCE_COLOR;
+  const originalTerm = process.env.TERM;
+
+  afterEach(() => {
+    setActiveTheme(BUILT_IN_THEMES.patches);
+    if (originalNoColor === undefined) delete process.env.NO_COLOR;
+    else process.env.NO_COLOR = originalNoColor;
+    if (originalForceColor === undefined) delete process.env.FORCE_COLOR;
+    else process.env.FORCE_COLOR = originalForceColor;
+    if (originalTerm === undefined) delete process.env.TERM;
+    else process.env.TERM = originalTerm;
+  });
+
+  it('renders a bold non-color selection prefix and zero ANSI colour SGRs under mono theme', () => {
+    setActiveTheme(BUILT_IN_THEMES.mono);
+    const nameplated = makeActor({
+      handle: 'bob',
+      nameplate: {
+        $typeName: 'patches.v1.Nameplate',
+        nameColor: '#FF69B4',
+        glyph: '✿',
+        badges: [],
+        avatarFrame: '',
+        statusLine: '',
+        profileBorder: '',
+      },
+    });
+    const richPost = post({
+      author: nameplated,
+      repostedBy: [makeActor({ id: 'actor-2', handle: 'carol' })],
+      repostedByTotal: 1,
+      community: makeCommunity({ name: 'computers', displayName: 'Computers' }),
+      editedAt: fromDate(new Date()),
+      labels: [makeLabel({ id: 'label-1', value: 'satire' })],
+      counts: makePostCounts({ likes: 4, replies: 1, reposts: 2, quotes: 1 }),
+      viewerState: makePostViewerState({ liked: true, bookmarked: true, reposted: true }),
+      quotedPost: post({ id: 'quoted-mono', body: 'quoted body', author: nameplated }),
+    });
+
+    const selected = render(<PostRow post={richPost} selected />);
+    const selectedFrame = selected.lastFrame() ?? '';
+    expect(hasColorSgr(selectedFrame)).toBe(false);
+    expect(sgrCodes(selectedFrame)).toContain('1');
+    expect(stripSgr(selectedFrame)).toContain('› ✿ @bob');
+    selected.unmount();
+
+    const unselected = render(<PostRow post={post()} />);
+    const unselectedFrame = unselected.lastFrame() ?? '';
+    expect(hasColorSgr(unselectedFrame)).toBe(false);
+    expect(stripSgr(unselectedFrame)).not.toContain('› @alice');
+    expect(stripSgr(unselectedFrame)).toContain('  @alice');
+    unselected.unmount();
+  });
+
+  it('renders the non-color selection prefix under delegated terminal theme', () => {
+    setActiveTheme(BUILT_IN_THEMES.terminal);
+    const selected = render(<PostRow post={post()} selected />);
+    const selectedFrame = selected.lastFrame() ?? '';
+    expect(hasColorSgr(selectedFrame)).toBe(false);
+    expect(stripSgr(selectedFrame)).toContain('› @alice');
+    selected.unmount();
+
+    const unselected = render(<PostRow post={post()} />);
+    expect(stripSgr(unselected.lastFrame() ?? '')).not.toContain('› @alice');
+    unselected.unmount();
+  });
+
+  it('renders the non-color selection prefix with zero colour SGRs when NO_COLOR=1', () => {
+    delete process.env.FORCE_COLOR;
+    process.env.NO_COLOR = '1';
+    const selected = render(<PostRow post={post()} selected />);
+    const selectedFrame = selected.lastFrame() ?? '';
+    expect(hasColorSgr(selectedFrame)).toBe(false);
+    expect(stripSgr(selectedFrame)).toContain('› @alice');
+    selected.unmount();
+  });
+
+  it('treats FORCE_COLOR=false with NO_COLOR=1 and TERM=dumb as colourless', () => {
+    process.env.FORCE_COLOR = 'false';
+    process.env.NO_COLOR = '1';
+    const forceFalse = render(<PostRow post={post()} selected />);
+    const forceFalseFrame = forceFalse.lastFrame() ?? '';
+    expect(hasColorSgr(forceFalseFrame)).toBe(false);
+    expect(stripSgr(forceFalseFrame)).toContain('› @alice');
+    forceFalse.unmount();
+
+    delete process.env.FORCE_COLOR;
+    delete process.env.NO_COLOR;
+    process.env.TERM = 'dumb';
+    const dumbTerm = render(<PostRow post={post()} selected />);
+    const dumbTermFrame = dumbTerm.lastFrame() ?? '';
+    expect(hasColorSgr(dumbTermFrame)).toBe(false);
+    expect(stripSgr(dumbTermFrame)).toContain('› @alice');
+    dumbTerm.unmount();
+  });
+
+  it('matches measurePostRowHeight under mono theme', () => {
+    setActiveTheme(BUILT_IN_THEMES.mono);
+    const target = post({ body: 'mono measured body text' });
+    const width = 40;
+    const rendered = render(<PostRow post={target} width={width} selected />);
+    const lines = (rendered.lastFrame() ?? '').split('\n').length;
+    expect(lines).toBe(measurePostRowHeight(target, width, false, false, false));
+    rendered.unmount();
   });
 });

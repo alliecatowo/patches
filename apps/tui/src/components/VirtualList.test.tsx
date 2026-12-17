@@ -256,6 +256,205 @@ describe('VirtualList (P12-004)', () => {
     expect(frame).toContain('[2]');
     expect(frame).toContain('[3]');
   });
+
+  it('keeps selection anchored by keyOf when refresh prepends new items and keeps it visible', async () => {
+    const renderList = (items: readonly string[]) => (
+      <VirtualList<string>
+        items={items}
+        keyOf={(item) => item}
+        measure={() => 1}
+        width={20}
+        budget={3}
+        isActive
+        renderItem={(item, state) => <Text>{state.selected ? `> ${item}` : `  ${item}`}</Text>}
+      />
+    );
+
+    const { lastFrame, stdin, rerender, unmount } = render(renderList(['p1', 'p2', 'p3', 'p4']));
+    stdin.write('j');
+    await settle();
+    expect(lastFrame()).toContain('2/4');
+    expect(lastFrame()).toContain('> p2');
+
+    rerender(renderList(['new1', 'new2', 'new3', 'p1', 'p2', 'p3', 'p4']));
+    await settle();
+    const afterPrepend = lastFrame() ?? '';
+    expect(afterPrepend).toContain('5/7');
+    expect(afterPrepend).toContain('> p2');
+    expect(afterPrepend.split('\n').length).toBeLessThanOrEqual(4);
+
+    // Movement after anchoring continues cleanly from the anchored item's new index.
+    stdin.write('k');
+    await settle();
+    expect(lastFrame()).toContain('4/7');
+    expect(lastFrame()).toContain('> p1');
+    unmount();
+  });
+
+  it('keeps selection anchored when an earlier item is removed', async () => {
+    const renderList = (items: readonly string[]) => (
+      <VirtualList<string>
+        items={items}
+        keyOf={(item) => item}
+        measure={() => 1}
+        width={20}
+        budget={5}
+        isActive
+        renderItem={(item, state) => <Text>{state.selected ? `> ${item}` : `  ${item}`}</Text>}
+      />
+    );
+
+    const { lastFrame, stdin, rerender, unmount } = render(renderList(['p1', 'p2', 'p3']));
+    stdin.write('j');
+    await settle();
+    expect(lastFrame()).toContain('2/3');
+    expect(lastFrame()).toContain('> p2');
+
+    rerender(renderList(['p2', 'p3']));
+    await settle();
+    expect(lastFrame()).toContain('1/2');
+    expect(lastFrame()).toContain('> p2');
+    unmount();
+  });
+
+  it('clamps cleanly when the selected item disappears and re-anchors on the clamped replacement', async () => {
+    const renderList = (items: readonly string[]) => (
+      <VirtualList<string>
+        items={items}
+        keyOf={(item) => item}
+        measure={() => 1}
+        width={20}
+        budget={5}
+        isActive
+        renderItem={(item, state) => <Text>{state.selected ? `> ${item}` : `  ${item}`}</Text>}
+      />
+    );
+
+    const { lastFrame, stdin, rerender, unmount } = render(renderList(['p1', 'p2', 'p3']));
+    stdin.write('j');
+    await settle();
+    stdin.write('j');
+    await settle();
+    expect(lastFrame()).toContain('3/3');
+    expect(lastFrame()).toContain('> p3');
+
+    // Deleting the last item clamps to the new tail (`p2`).
+    rerender(renderList(['p1', 'p2']));
+    await settle();
+    expect(lastFrame()).toContain('2/2');
+    expect(lastFrame()).toContain('> p2');
+
+    // Prepending after a deletion anchors on the clamped replacement (`p2`).
+    rerender(renderList(['new1', 'p1', 'p2']));
+    await settle();
+    expect(lastFrame()).toContain('3/3');
+    expect(lastFrame()).toContain('> p2');
+    unmount();
+  });
+
+  it('anchors selection after loading from empty and still honours explicit jumps', async () => {
+    const renderList = (
+      items: readonly string[],
+      jump?: { edge: 'top' | 'bottom'; nonce: number },
+    ) => (
+      <VirtualList<string>
+        items={items}
+        keyOf={(item) => item}
+        measure={() => 1}
+        width={20}
+        budget={5}
+        isActive
+        jump={jump}
+        renderItem={(item, state) => <Text>{state.selected ? `> ${item}` : `  ${item}`}</Text>}
+      />
+    );
+
+    const { lastFrame, rerender, unmount } = render(renderList([]));
+    rerender(renderList(['p1', 'p2']));
+    await settle();
+    expect(lastFrame()).toContain('1/2');
+    expect(lastFrame()).toContain('> p1');
+
+    rerender(renderList(['new1', 'p1', 'p2']));
+    await settle();
+    expect(lastFrame()).toContain('2/3');
+    expect(lastFrame()).toContain('> p1');
+
+    rerender(renderList(['new1', 'p1', 'p2'], { edge: 'top', nonce: 1 }));
+    await settle();
+    expect(lastFrame()).toContain('1/3');
+    expect(lastFrame()).toContain('> new1');
+    unmount();
+  });
+
+  it('notifies onSelectionChange on prepend anchoring, deletion clamping, and jump without double-firing on j/k', async () => {
+    const onSelectionChange = vi.fn();
+    const renderList = (
+      items: readonly string[],
+      jump?: { edge: 'top' | 'bottom'; nonce: number },
+    ) => (
+      <VirtualList<string>
+        items={items}
+        keyOf={(item) => item}
+        measure={() => 1}
+        width={20}
+        budget={5}
+        isActive
+        jump={jump}
+        onSelectionChange={onSelectionChange}
+        renderItem={(item, state) => <Text>{state.selected ? `> ${item}` : `  ${item}`}</Text>}
+      />
+    );
+
+    const { stdin, rerender, unmount } = render(renderList(['p1', 'p2', 'p3']));
+    await settle();
+    expect(onSelectionChange).not.toHaveBeenCalled();
+
+    // Keyboard movement notifies exactly once per press (never double-fired by effect).
+    stdin.write('j');
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(1);
+    expect(onSelectionChange).toHaveBeenLastCalledWith(1, 'p2');
+
+    stdin.write('k');
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(2);
+    expect(onSelectionChange).toHaveBeenLastCalledWith(0, 'p1');
+
+    stdin.write('j');
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(3);
+    expect(onSelectionChange).toHaveBeenLastCalledWith(1, 'p2');
+
+    // Prepend shifts anchored `p2` from index 1 -> 3.
+    onSelectionChange.mockClear();
+    rerender(renderList(['n1', 'n2', 'p1', 'p2', 'p3']));
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(1);
+    expect(onSelectionChange).toHaveBeenCalledWith(3, 'p2');
+
+    // Deleting anchored `p2` in place keeps index 3 but changes item to `p3`.
+    onSelectionChange.mockClear();
+    rerender(renderList(['n1', 'n2', 'p1', 'p3']));
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(1);
+    expect(onSelectionChange).toHaveBeenCalledWith(3, 'p3');
+
+    // Deleting the tail item `p3` clamps index 3 -> 2 (`p1`).
+    onSelectionChange.mockClear();
+    rerender(renderList(['n1', 'n2', 'p1']));
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(1);
+    expect(onSelectionChange).toHaveBeenCalledWith(2, 'p1');
+
+    // Shell `jump` notifies with the jumped index and item.
+    onSelectionChange.mockClear();
+    rerender(renderList(['n1', 'n2', 'p1'], { edge: 'top', nonce: 1 }));
+    await settle();
+    expect(onSelectionChange).toHaveBeenCalledTimes(1);
+    expect(onSelectionChange).toHaveBeenCalledWith(0, 'n1');
+    unmount();
+  });
 });
 
 describe('scrollThumbRows', () => {

@@ -103,71 +103,117 @@ export function usePaginatedList<T>(
   const cached = cacheKey === undefined ? undefined : readListCache<T>(cacheKey);
   const [items, setItems] = useState<readonly T[]>(() => cached?.items ?? []);
   const [cursor, setCursor] = useState(() => cached?.cursor ?? '');
-  const [hasMore, setHasMore] = useState(() => cached?.hasMore ?? true);
+  const [hasMore, setHasMore] = useState(() => cached?.hasMore ?? false);
   const [loading, setLoading] = useState(() => cached === undefined);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<FriendlyError | undefined>(undefined);
   const [refreshing, setRefreshing] = useState(false);
   const [newCount, setNewCount] = useState(0);
-  // Guards against `loadMore()` firing twice before the first response lands —
-  // state updates from the in-flight request wouldn't be visible yet.
+  // Track the active fetch scope so switching back to an already-warm `cacheKey`
+  // (e.g. from an uncached view with an in-flight request) hydrates the cached page
+  // and clears stale loading/refreshing/loadingMore/error flags synchronously without
+  // extra renders on fresh warm B-043 mounts.
+  const [trackedScope, setTrackedScope] = useState<{
+    cacheKey: string | undefined;
+    fetch: FetchPage<T>;
+    target: string;
+  }>(() => ({ cacheKey, fetch, target }));
+  if (
+    trackedScope.cacheKey !== cacheKey ||
+    trackedScope.fetch !== fetch ||
+    trackedScope.target !== target
+  ) {
+    setTrackedScope({ cacheKey, fetch, target });
+    const warm = cacheKey === undefined ? undefined : readListCache<T>(cacheKey);
+    if (warm !== undefined) {
+      setItems(warm.items);
+      setCursor(warm.cursor);
+      setHasMore(warm.hasMore);
+      setError(undefined);
+      setLoading(false);
+      setRefreshing(false);
+      setLoadingMore(false);
+    }
+  }
+  // Guards against `loadMore()` / `refresh()` firing twice before an in-flight
+  // request settles — React state updates from that request wouldn't be visible yet.
   const fetchingRef = useRef(false);
+  // Monotonically increasing request ID: every fetch (`useEffect`, `loadMore`,
+  // `refresh`) claims a fresh ID and any effect cleanup / unmount advances it, so
+  // stale or cancelled responses never overwrite newer state or clobber `fetchingRef`.
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
+    const cleanup = (): void => {
+      requestIdRef.current += 1;
+      fetchingRef.current = false;
+    };
     // Already warm for this key — a second mount with the same `cacheKey` (the
     // palette's frozen background snapshot) renders the cached page and never issues
     // a second request behind it.
-    if (cacheKey !== undefined && listCache.has(cacheKey)) return;
-    let cancelled = false;
+    if (cacheKey !== undefined && listCache.has(cacheKey)) return cleanup;
+    const id = ++requestIdRef.current;
     fetchingRef.current = true;
     fetch('')
       .then((result) => {
-        if (cancelled) return;
+        if (requestIdRef.current !== id) return;
+        const nextCursor = result.page?.nextCursor ?? '';
+        const nextHasMore = result.page?.hasMore ?? false;
         setItems(result.items);
-        setCursor(result.page?.nextCursor ?? '');
-        setHasMore(result.page?.hasMore ?? false);
+        setCursor(nextCursor);
+        setHasMore(nextHasMore);
+        setError(undefined);
         writeListCache(cacheKey, {
           items: result.items,
-          cursor: result.page?.nextCursor ?? '',
-          hasMore: result.page?.hasMore ?? false,
+          cursor: nextCursor,
+          hasMore: nextHasMore,
         });
       })
       .catch((thrown: unknown) => {
-        if (!cancelled) setError(describeGrpcError(thrown, target));
+        if (requestIdRef.current !== id) return;
+        setError(describeGrpcError(thrown, target));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (requestIdRef.current !== id) return;
+        setLoading(false);
+        setRefreshing(false);
+        setLoadingMore(false);
         fetchingRef.current = false;
       });
-    return () => {
-      cancelled = true;
-    };
+    return cleanup;
     // Re-runs only when the caller passes a new `fetch` (a new feed/actor) or
     // `cacheKey`, not on every render — screens memoize `fetch` with `useCallback`.
   }, [fetch, target, cacheKey]);
 
   const loadMore = useCallback(() => {
     if (fetchingRef.current || !hasMore) return;
+    const id = ++requestIdRef.current;
     fetchingRef.current = true;
     setLoadingMore(true);
     fetch(cursor)
       .then((result) => {
+        if (requestIdRef.current !== id) return;
+        const nextCursor = result.page?.nextCursor ?? '';
+        const nextHasMore = result.page?.hasMore ?? false;
         setItems((previous) => {
           const next = [...previous, ...result.items];
           writeListCache(cacheKey, {
             items: next,
-            cursor: result.page?.nextCursor ?? '',
-            hasMore: result.page?.hasMore ?? false,
+            cursor: nextCursor,
+            hasMore: nextHasMore,
           });
           return next;
         });
-        setCursor(result.page?.nextCursor ?? '');
-        setHasMore(result.page?.hasMore ?? false);
+        setCursor(nextCursor);
+        setHasMore(nextHasMore);
+        setError(undefined);
       })
       .catch((thrown: unknown) => {
+        if (requestIdRef.current !== id) return;
         setError(describeGrpcError(thrown, target));
       })
       .finally(() => {
+        if (requestIdRef.current !== id) return;
         setLoadingMore(false);
         fetchingRef.current = false;
       });
@@ -175,10 +221,14 @@ export function usePaginatedList<T>(
 
   const refresh = useCallback(() => {
     if (fetchingRef.current) return;
+    const id = ++requestIdRef.current;
     fetchingRef.current = true;
     setRefreshing(true);
     fetch('')
       .then((result) => {
+        if (requestIdRef.current !== id) return;
+        const nextCursor = result.page?.nextCursor ?? '';
+        const nextHasMore = result.page?.hasMore ?? false;
         setItems((previous) => {
           if (identify !== undefined) {
             const known = new Set(previous.map(identify));
@@ -186,19 +236,21 @@ export function usePaginatedList<T>(
           }
           return result.items;
         });
-        setCursor(result.page?.nextCursor ?? '');
-        setHasMore(result.page?.hasMore ?? false);
+        setCursor(nextCursor);
+        setHasMore(nextHasMore);
         setError(undefined);
         writeListCache(cacheKey, {
           items: result.items,
-          cursor: result.page?.nextCursor ?? '',
-          hasMore: result.page?.hasMore ?? false,
+          cursor: nextCursor,
+          hasMore: nextHasMore,
         });
       })
       .catch((thrown: unknown) => {
+        if (requestIdRef.current !== id) return;
         setError(describeGrpcError(thrown, target));
       })
       .finally(() => {
+        if (requestIdRef.current !== id) return;
         setRefreshing(false);
         fetchingRef.current = false;
       });
