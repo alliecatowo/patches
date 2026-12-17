@@ -35,6 +35,11 @@ export function createKeyLayerStack(): KeyLayerStack {
 
 const KeyLayerContext = createContext<KeyLayerStack | undefined>(undefined);
 
+/** True when this component is mounted inside a `KeyLayerProvider` (the shell). */
+export function useHasKeyLayerStack(): boolean {
+  return useContext(KeyLayerContext) !== undefined;
+}
+
 export function KeyLayerProvider({
   stack,
   children,

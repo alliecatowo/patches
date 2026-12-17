@@ -159,6 +159,9 @@ export interface AppProps {
   /** `patches visit @handle[/slug]` (P45-006) — opens straight to that actor's
    * Patches Page, one level above the timeline so `Esc` still lands somewhere. */
   initialPageTarget?: { handle: string; slug: string } | undefined;
+  /** Overridden in tests — defaults to `createVaultE2eeSender`, which opens the account's
+   * OS-keyring-wrapped file vault. */
+  e2eeSenderFactory?: ((activeSession: ActiveSession) => VaultE2eeSender) | undefined;
 }
 
 /** Optimistic overlay for one post's reaction state (P4-004, spec §79) — only the
@@ -226,6 +229,7 @@ export function App({
   openMediaOptions,
   pageEditorOptions,
   pageDraftStore,
+  e2eeSenderFactory,
 }: AppProps): ReactElement {
   const { exit } = useApp();
   const { isRawModeSupported } = useStdin();
@@ -567,24 +571,27 @@ export function App({
       const existing = e2eeSenderRef.current;
       if (existing?.key === key) return existing.sender;
       existing?.sender.close();
-      const created = createVaultE2eeSender({
-        account: { nodeOrigin: api.target, userId: activeSession.userId },
-        allowInsecureKeyFile: allowInsecureCredentialFile,
-        // B-107: once an identity exists (restored or freshly enrolled), this builds
-        // its authenticated transports. Kept here — not inside e2ee-send — so the
-        // vault layer stays transport-free.
-        buildTransports: (identity: LocalDeviceIdentity, vault: RatchetSessionVault) =>
-          createE2eeTransports({
-            api,
-            accessToken: ensureAccessToken,
-            identity,
-            pinVault: vault,
-          }),
-      });
+      const created =
+        e2eeSenderFactory !== undefined
+          ? e2eeSenderFactory(activeSession)
+          : createVaultE2eeSender({
+              account: { nodeOrigin: api.target, userId: activeSession.userId },
+              allowInsecureKeyFile: allowInsecureCredentialFile,
+              // B-107: once an identity exists (restored or freshly enrolled), this builds
+              // its authenticated transports. Kept here — not inside e2ee-send — so the
+              // vault layer stays transport-free.
+              buildTransports: (identity: LocalDeviceIdentity, vault: RatchetSessionVault) =>
+                createE2eeTransports({
+                  api,
+                  accessToken: ensureAccessToken,
+                  identity,
+                  pinVault: vault,
+                }),
+            });
       e2eeSenderRef.current = { key, sender: created };
       return created;
     },
-    [api, ensureAccessToken, allowInsecureCredentialFile],
+    [api, ensureAccessToken, allowInsecureCredentialFile, e2eeSenderFactory],
   );
   /** Actor id for enrollment material (certificates bind actor + device). */
   function actorIdFor(activeSession: ActiveSession): string {
@@ -814,10 +821,25 @@ export function App({
       const sender = session === undefined ? undefined : e2eeSenderFor(session);
       if (sender === undefined || !sender.enrolled()) return Promise.resolve({ rows: [] });
       // The open thread is being read live — never count its drain toward durable unread.
-      return sender.pollMailbox(conversationId, { reading: true }).then((result) => ({
-        rows: result.rows,
-        ...(result.controls !== undefined ? { controls: result.controls } : {}),
-      }));
+      return sender
+        .pollMailbox(conversationId, { reading: true })
+        .then((result): E2eeDrain => {
+          const nextFault = sender.fault();
+          if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+          return {
+            rows: result.rows,
+            ...(result.controls !== undefined ? { controls: result.controls } : {}),
+            ...(result.error !== undefined ? { error: result.error } : {}),
+          };
+        })
+        .catch((): E2eeDrain => {
+          const nextFault = sender.fault();
+          if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+          return {
+            rows: [],
+            error: 'Could not receive encrypted messages right now. Press Ctrl+R to retry.',
+          };
+        });
     },
     [session, e2eeSenderFor],
   );
@@ -844,7 +866,10 @@ export function App({
     (conversationId: string): void => {
       const sender = session === undefined ? undefined : e2eeSenderFor(session);
       if (sender === undefined) return;
-      void sender.clearConversationUnread(conversationId);
+      void sender.clearConversationUnread(conversationId).catch(() => {
+        const nextFault = sender.fault();
+        if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+      });
     },
     [session, e2eeSenderFor],
   );
@@ -919,6 +944,7 @@ export function App({
   // Bumped by `NotificationsScreen`'s `m` so the status-bar badge doesn't wait for
   // `useUnreadCount`'s next screen-change/60s refresh (`screenKey` below).
   const [unreadNonce, setUnreadNonce] = useState(0);
+  const handleReadStateChanged = useCallback(() => setUnreadNonce((current) => current + 1), []);
   const unreadCount = useUnreadCount(
     api,
     session !== undefined,
@@ -2052,6 +2078,8 @@ export function App({
   }
 
   function openCommandPalette(): void {
+    setPendingGo(false);
+    pendingPaneRef.current = false;
     modals.push({
       id: 'command-palette',
       title: 'Commands',
@@ -2085,6 +2113,41 @@ export function App({
       exit();
       return;
     }
+    // Complete an already-armed `g <key>` / `Ctrl+W <key>` prefix before screen key layers
+    // run, so fast-typed coalesced chords (`g s`, `g n`, `Ctrl+W h`) are never stolen by a
+    // list screen's single-letter bindings while still letting `Ctrl+P` escape to the palette.
+    if (pendingGoRef.current && !isCtrlKey(input, key, 'p')) {
+      setPendingGo(false);
+      const allowSplit = pendingGoAllowSplitRef.current;
+      pendingGoAllowSplitRef.current = false;
+      if (input === 'p') openOwnProfile();
+      else if (input === 'l') goTo({ screen: 'local' });
+      else if (input === 'h') requireSession({ screen: 'home' });
+      else if (input === 's') goTo({ screen: 'search' });
+      else if (input === 'b') requireSession({ screen: 'bookmarks' });
+      else if (input === 'n') requireSession({ screen: 'notifications' });
+      else if (input === 'v') openOwnPage({ allowSplit });
+      else if (input === 'e') requireSession({ screen: 'editProfile' });
+      else if (input === 'd') requireSession({ screen: 'messages' });
+      else if (input === 'c') {
+        notify(`g ${input} is registered but its screen is not connected yet.`, 'error');
+      } else if (input === 'g') {
+        setListJump((current) => ({ edge: 'top', nonce: (current?.nonce ?? 0) + 1 }));
+      }
+      return;
+    }
+    // `Ctrl+W h` / `Ctrl+W l` — B-048's directional alias to `Tab`: `h` focuses the
+    // primary pane, `l` the secondary, matching the owner's tmux/vim muscle memory.
+    // A no-op (still consumes the key) when the screen isn't split, same as `Tab`
+    // above.
+    if (pendingPaneRef.current && !isCtrlKey(input, key, 'p')) {
+      pendingPaneRef.current = false;
+      if (splitActive) {
+        if (input === 'h') setPaneFocusSecondary(false);
+        else if (input === 'l') setPaneFocusSecondary(true);
+      }
+      return;
+    }
     if (inputLayers.dispatch(input, key)) return;
     if (modals.top !== undefined && key.escape) {
       closeTopModal();
@@ -2109,38 +2172,6 @@ export function App({
       openCommandPalette();
       return;
     }
-    if (pendingGoRef.current) {
-      setPendingGo(false);
-      const allowSplit = pendingGoAllowSplitRef.current;
-      pendingGoAllowSplitRef.current = false;
-      if (input === 'p') openOwnProfile();
-      else if (input === 'l') goTo({ screen: 'local' });
-      else if (input === 'h') requireSession({ screen: 'home' });
-      else if (input === 's') goTo({ screen: 'search' });
-      else if (input === 'b') requireSession({ screen: 'bookmarks' });
-      else if (input === 'n') requireSession({ screen: 'notifications' });
-      else if (input === 'v') openOwnPage({ allowSplit });
-      else if (input === 'e') requireSession({ screen: 'editProfile' });
-      else if (input === 'd') requireSession({ screen: 'messages' });
-      else if (input === 'c') {
-        notify(`g ${input} is registered but its screen is not connected yet.`, 'error');
-      } else if (input === 'g') {
-        setListJump((current) => ({ edge: 'top', nonce: (current?.nonce ?? 0) + 1 }));
-      }
-      return;
-    }
-    // `Ctrl+W h` / `Ctrl+W l` — B-048's directional alias to `Tab`: `h` focuses the
-    // primary pane, `l` the secondary, matching the owner's tmux/vim muscle memory.
-    // A no-op (still consumes the key) when the screen isn't split, same as `Tab`
-    // above.
-    if (pendingPaneRef.current) {
-      pendingPaneRef.current = false;
-      if (splitActive) {
-        if (input === 'h') setPaneFocusSecondary(false);
-        else if (input === 'l') setPaneFocusSecondary(true);
-      }
-      return;
-    }
     if (key.tab && splitActive) {
       setPaneFocusSecondary((current) => !current);
       return;
@@ -2154,8 +2185,9 @@ export function App({
       // handler stands down rather than racing it closed mid-thread. Signed out, the
       // drawer renders nothing to consume the key, so this is the only path left.
       if (drawerRequested) setDrawerRequested(false);
-      else if (dmDrawerRequested && session === undefined) setDmDrawerRequested(false);
-      else if (dmDrawerRequested) {
+      else if (dmDrawerRequested && (!dmDrawerOpen || session === undefined))
+        setDmDrawerRequested(false);
+      else if (dmDrawerOpen) {
         /* MessagesScreen's own `onBack` closes it (see the drawer's JSX above). */
       } else back();
       return;
@@ -2582,7 +2614,7 @@ export function App({
         return session === undefined ? null : (
           <MessagesScreen
             api={messagesApi}
-            isActive={active}
+            isActive={active && overlayEntry === undefined && !anyDrawerOpen}
             initialConversationId={target.conversationId}
             viewerActorId={session.userId}
             dmRetentionDays={dmRetentionDays}
@@ -2599,7 +2631,7 @@ export function App({
               setStack((s) => push(s, { screen: 'safetyNumber', targetActorId: actorId }))
             }
             onResetSession={resetSecureSessionFor}
-            onReadStateChanged={() => setUnreadNonce((current) => current + 1)}
+            onReadStateChanged={handleReadStateChanged}
             refreshToken={feedNonce}
           />
         );
@@ -2624,7 +2656,7 @@ export function App({
               setStack((s) => push(s, { screen: 'messages', conversationId }))
             }
             onOpenAuthor={(actor) => openProfile(actor.id, actor)}
-            onReadStateChanged={() => setUnreadNonce((current) => current + 1)}
+            onReadStateChanged={handleReadStateChanged}
           />
         );
       case 'report':
@@ -2971,9 +3003,7 @@ export function App({
                                     setDrawerRequested(false);
                                     openProfile(actor.id, actor);
                                   }}
-                                  onReadStateChanged={() =>
-                                    setUnreadNonce((current) => current + 1)
-                                  }
+                                  onReadStateChanged={handleReadStateChanged}
                                 />
                               )}
                             </Drawer>
@@ -2988,7 +3018,7 @@ export function App({
                               {session === undefined ? null : (
                                 <MessagesScreen
                                   api={messagesApi}
-                                  isActive={screenIsActive && !pendingGo}
+                                  isActive={overlayEntry === undefined}
                                   viewerActorId={session.userId}
                                   dmRetentionDays={dmRetentionDays}
                                   glyphSet={glyphSet}
@@ -3011,9 +3041,7 @@ export function App({
                                       push(s, { screen: 'safetyNumber', targetActorId: actorId }),
                                     );
                                   }}
-                                  onReadStateChanged={() =>
-                                    setUnreadNonce((current) => current + 1)
-                                  }
+                                  onReadStateChanged={handleReadStateChanged}
                                   refreshToken={feedNonce}
                                 />
                               )}
