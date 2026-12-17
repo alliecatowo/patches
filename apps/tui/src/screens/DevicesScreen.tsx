@@ -6,7 +6,7 @@ import type { PatchesApi } from '../api/client.js';
 import { describeGrpcError, type FriendlyError } from '../api/errors.js';
 import { E2EE_DEVICE_STATUS_SCHEMA, enumWireName } from '../api/wire/enums.js';
 import type { ActiveSession } from '../auth/session.js';
-import { theme } from '../theme/index.js';
+import { useToneProps } from '../theme/index.js';
 import { Loading } from '../components/Loading.js';
 import { DeviceLinkError } from '../e2ee/device-link.js';
 import { ENROLLMENT_REFUSAL_COPY } from '../e2ee/enrollment.js';
@@ -154,6 +154,11 @@ function loadDevices(api: PatchesApi, session: ActiveSession): Promise<DeviceEnt
  * peer-visible security event in its result, and is offered only where the node's
  * capability says enrollment traffic is accepted.
  */
+function describeActionError(error: unknown, target: string): string {
+  const friendly = describeGrpcError(error, target);
+  return friendly.hint === '' ? friendly.title : `${friendly.title} ${friendly.hint}`;
+}
+
 export function DevicesScreen({
   api,
   session,
@@ -169,7 +174,15 @@ export function DevicesScreen({
   onDiscardLink,
   onBack,
 }: DevicesScreenProps): ReactElement {
-  const [state, setState] = useState<DevicesState>({ status: 'loading' });
+  const toneColor = useToneProps();
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loadOutcome, setLoadOutcome] = useState<
+    { attempt: number; state: DevicesState } | undefined
+  >(undefined);
+  const state: DevicesState =
+    loadOutcome !== undefined && loadOutcome.attempt === loadAttempt
+      ? loadOutcome.state
+      : { status: 'loading' };
   const [revokeFlow, setRevokeFlow] = useState<RevokeFlow>({ status: 'idle' });
   const [enrollFlow, setEnrollFlow] = useState<EnrollFlow>({ status: 'idle' });
   const [selectedDevice, setSelectedDevice] = useState(0);
@@ -178,21 +191,30 @@ export function DevicesScreen({
   const [linkApproval, setLinkApproval] = useState<LinkApprovalFlow>({ status: 'idle' });
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  function reloadDevices(): void {
+    setLoadAttempt((value) => value + 1);
+  }
+
   useEffect(() => {
     let cancelled = false;
     loadDevices(api, session)
       .then((devices) => {
-        if (!cancelled) setState({ status: 'ready', devices });
+        if (!cancelled) {
+          setLoadOutcome({ attempt: loadAttempt, state: { status: 'ready', devices } });
+        }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setState({ status: 'error', error: describeGrpcError(error, api.target) });
+          setLoadOutcome({
+            attempt: loadAttempt,
+            state: { status: 'error', error: describeGrpcError(error, api.target) },
+          });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [api, session]);
+  }, [api, session, loadAttempt]);
 
   /** ADR 0037 §1 step 2: refresh on focus and every `PENDING_LINKS_REFRESH_MS` while
    * this screen is visible — an offer is only useful for the ten minutes it lives. */
@@ -263,7 +285,7 @@ export function DevicesScreen({
           'anything that device already received.',
       });
       const devices = await loadDevices(api, session);
-      setState({ status: 'ready', devices });
+      setLoadOutcome({ attempt: loadAttempt, state: { status: 'ready', devices } });
       setSelectedDevice((index) => Math.min(index, Math.max(devices.length - 1, 0)));
     } catch (error) {
       setRevokeFlow({ status: 'error', message: describeGrpcError(error, api.target).title });
@@ -288,7 +310,13 @@ export function DevicesScreen({
   async function runEnrollment(): Promise<void> {
     if (onEnrollE2ee === undefined) return;
     setEnrollFlow({ status: 'running' });
-    const outcome = await onEnrollE2ee();
+    let outcome: Awaited<ReturnType<typeof onEnrollE2ee>>;
+    try {
+      outcome = await onEnrollE2ee();
+    } catch (error) {
+      setEnrollFlow({ status: 'error', message: describeActionError(error, api.target) });
+      return;
+    }
     if (outcome.needsAuthority === true) {
       // ADR 0037 §2: not a dead end — hand off to the link/rotate chooser instead of
       // rendering `outcome.copy` as an error.
@@ -304,7 +332,7 @@ export function DevicesScreen({
       });
       try {
         const devices = await loadDevices(api, session);
-        setState({ status: 'ready', devices });
+        setLoadOutcome({ attempt: loadAttempt, state: { status: 'ready', devices } });
       } catch {
         // The roster refresh is cosmetic here; the enrollment result stands on its own.
       }
@@ -316,9 +344,20 @@ export function DevicesScreen({
   useInput(
     (input, key) => {
       if (key.escape) {
+        // Never leave or reset a flow mid-flight while a destructive/vault operation is running.
+        if (
+          revokeFlow.status === 'revoking' ||
+          revokeFlow.status === 'wiping' ||
+          enrollFlow.status === 'running' ||
+          linkApproval.status === 'approving' ||
+          linkApproval.status === 'discarding'
+        ) {
+          return;
+        }
         if (
           revokeFlow.status === 'confirming' ||
           revokeFlow.status === 'done' ||
+          revokeFlow.status === 'offering_wipe' ||
           revokeFlow.status === 'error' ||
           revokeFlow.status === 'wiped'
         ) {
@@ -333,7 +372,11 @@ export function DevicesScreen({
           setEnrollFlow({ status: 'idle' });
           return;
         }
-        if (linkApproval.status !== 'idle') {
+        if (
+          linkApproval.status === 'confirming' ||
+          linkApproval.status === 'done' ||
+          linkApproval.status === 'error'
+        ) {
           setLinkApproval({ status: 'idle' });
           return;
         }
@@ -342,7 +385,7 @@ export function DevicesScreen({
       }
       if (linkApproval.status === 'confirming') {
         if (input === 'y') void approveLink(linkApproval.link);
-        else if (input === 'n' || key.return) void discardLink(linkApproval.link);
+        else if (input === 'n') void discardLink(linkApproval.link);
         return;
       }
       if (linkApproval.status === 'approving' || linkApproval.status === 'discarding') return;
@@ -357,7 +400,7 @@ export function DevicesScreen({
       }
       if (revokeFlow.status === 'offering_wipe') {
         if (input === 'y') void wipeLocalState();
-        else if (input === 'n' || key.escape) setRevokeFlow({ status: 'idle' });
+        else if (input === 'n') setRevokeFlow({ status: 'idle' });
         return;
       }
       if (revokeFlow.status === 'revoking' || revokeFlow.status === 'wiping') return;
@@ -379,6 +422,10 @@ export function DevicesScreen({
       if (enrollFlow.status === 'running') return;
       if (enrollFlow.status === 'done' || enrollFlow.status === 'error') {
         setEnrollFlow({ status: 'idle' });
+        return;
+      }
+      if (state.status === 'error') {
+        if (input === 'r') reloadDevices();
         return;
       }
       if (state.status === 'ready' && state.devices.length > 0) {
@@ -423,26 +470,41 @@ export function DevicesScreen({
     { isActive },
   );
 
-  const showEnrollHint = onEnrollE2ee !== undefined && enrollmentOffered(e2eeCapabilityState);
+  const showEnrollHint =
+    onEnrollE2ee !== undefined &&
+    enrollmentOffered(e2eeCapabilityState) &&
+    thisDeviceId === undefined;
 
   if (state.status === 'loading') return <Loading label="Loading devices..." />;
   if (state.status === 'error') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color={theme.error}>Failed to load devices</Text>
+        <Text {...toneColor('error')} bold>
+          Failed to load devices
+        </Text>
         <Text>{state.error.title}</Text>
+        {state.error.hint === '' ? null : (
+          <Text {...toneColor('muted')} dimColor>
+            {state.error.hint}
+          </Text>
+        )}
+        <Text {...toneColor('muted')} dimColor>
+          r retry · Esc back
+        </Text>
       </Box>
     );
   }
 
   return (
     <Box flexDirection="column">
-      <Text color={theme.accent} bold>
+      <Text {...toneColor('accent')} bold>
         E2EE Devices
       </Text>
       <Box marginTop={1} flexDirection="column">
         {state.devices.length === 0 ? (
-          <Text color={theme.muted}>No E2EE devices enrolled.</Text>
+          <Text {...toneColor('muted')} dimColor>
+            No E2EE devices enrolled.
+          </Text>
         ) : (
           state.devices.map((device, index) => {
             const selected = index === selectedDevice;
@@ -451,8 +513,9 @@ export function DevicesScreen({
             return (
               <Text
                 key={device.deviceId}
-                color={selected ? theme.accent : theme.muted}
+                {...toneColor(selected ? 'accent' : 'muted')}
                 bold={selected}
+                dimColor={!selected}
               >
                 {selected ? '› ' : '  '}
                 {device.deviceId}
@@ -465,7 +528,7 @@ export function DevicesScreen({
         {thisDeviceId !== undefined &&
         state.status === 'ready' &&
         !state.devices.some((device) => device.deviceId === thisDeviceId) ? (
-          <Text color={theme.warn}>
+          <Text {...toneColor('warn')} bold>
             This computer’s enrolled device ({thisDeviceId}) is missing from the served roster — it
             may have been revoked elsewhere.
           </Text>
@@ -475,17 +538,19 @@ export function DevicesScreen({
         <Box marginTop={1} flexDirection="column">
           <Text bold>Pending link requests</Text>
           {pendingLinks.status === 'not-authority' && (
-            <Text color={theme.muted} wrap="wrap">
+            <Text {...toneColor('muted')} dimColor wrap="wrap">
               {NOT_AUTHORITY_SECTION_COPY}
             </Text>
           )}
           {pendingLinks.status === 'error' && (
-            <Text color={theme.error} wrap="wrap">
+            <Text {...toneColor('error')} bold wrap="wrap">
               {pendingLinks.message}
             </Text>
           )}
           {pendingLinks.status === 'ready' && pendingLinks.links.length === 0 && (
-            <Text color={theme.muted}>No pending link requests.</Text>
+            <Text {...toneColor('muted')} dimColor>
+              No pending link requests.
+            </Text>
           )}
           {pendingLinks.status === 'ready' &&
             pendingLinks.links.map((link, index) => {
@@ -495,8 +560,9 @@ export function DevicesScreen({
               return (
                 <Text
                   key={link.linkId}
-                  color={selected ? theme.accent : theme.muted}
+                  {...toneColor(selected ? 'accent' : 'muted')}
                   bold={selected}
+                  dimColor={!selected}
                 >
                   {selected ? '› ' : '  '}
                   {link.deviceId.slice(0, 8)} · {link.sas} · expires in {String(remainingMinutes)}m
@@ -507,82 +573,88 @@ export function DevicesScreen({
       )}
       <Box marginTop={1} flexDirection="column">
         {linkApproval.status === 'confirming' && (
-          <Text color={theme.warn} wrap="wrap">
-            Does the code on the other device match? [y/N]
+          <Text {...toneColor('warn')} bold wrap="wrap">
+            Does the code on the other device match? y approve · n discard · Esc back
           </Text>
         )}
         {linkApproval.status === 'approving' && <Loading label="Approving device link..." />}
         {linkApproval.status === 'discarding' && <Loading label="Discarding device link..." />}
         {linkApproval.status === 'done' && (
-          <Text color={theme.ok} wrap="wrap">
+          <Text {...toneColor('ok')} bold wrap="wrap">
             {linkApproval.message}
           </Text>
         )}
         {linkApproval.status === 'error' && (
-          <Text color={theme.error} wrap="wrap">
+          <Text {...toneColor('error')} bold wrap="wrap">
             {linkApproval.message}
           </Text>
         )}
       </Box>
       <Box marginTop={1} flexDirection="column">
         {revokeFlow.status === 'confirming' && (
-          <Text color={theme.warn}>
+          <Text {...toneColor('warn')} bold>
             Revoke device {revokeFlow.device.deviceId}? y/Enter confirm · n/Esc cancel
           </Text>
         )}
         {revokeFlow.status === 'revoking' && <Loading label="Revoking..." />}
         {revokeFlow.status === 'done' && (
-          <Text color={theme.ok} wrap="wrap">
+          <Text {...toneColor('ok')} bold wrap="wrap">
             {revokeFlow.message}
           </Text>
         )}
         {revokeFlow.status === 'offering_wipe' && (
           <Box flexDirection="column">
-            <Text color={theme.warn} wrap="wrap">
+            <Text {...toneColor('warn')} bold wrap="wrap">
               Also erase THIS computer’s stored encrypted message history? Revocation alone never
               removes what a device already holds.
             </Text>
-            <Text color={theme.muted}>y erase · n/Esc keep</Text>
+            <Text {...toneColor('muted')} dimColor>
+              y erase · n/Esc keep
+            </Text>
           </Box>
         )}
         {revokeFlow.status === 'wiping' && <Loading label="Erasing local encrypted state..." />}
         {revokeFlow.status === 'wiped' && (
-          <Text color={theme.ok}>Local encrypted state erased on this machine.</Text>
+          <Text {...toneColor('ok')} bold>
+            Local encrypted state erased on this machine.
+          </Text>
         )}
         {revokeFlow.status === 'error' && (
-          <Text color={theme.error} wrap="wrap">
+          <Text {...toneColor('error')} bold wrap="wrap">
             {revokeFlow.message}
           </Text>
         )}
         {enrollFlow.status === 'confirming' && (
           <Box flexDirection="column">
-            <Text color={theme.warn} wrap="wrap">
+            <Text {...toneColor('warn')} bold wrap="wrap">
               Enroll THIS computer as an encrypted-messaging device? Its keys are generated here and
               never leave it; the account’s device list gains one entry.
             </Text>
-            <Text color={theme.muted}>y/Enter enroll · n/Esc cancel</Text>
+            <Text {...toneColor('muted')} dimColor>
+              y/Enter enroll · n/Esc cancel
+            </Text>
           </Box>
         )}
         {enrollFlow.status === 'running' && <Loading label="Enrolling this device..." />}
         {enrollFlow.status === 'done' && (
           <Box flexDirection="column">
-            <Text color={theme.ok} wrap="wrap">
+            <Text {...toneColor('ok')} bold wrap="wrap">
               {enrollFlow.message}
             </Text>
             {enrollFlow.peerWarning !== undefined && (
-              <Text color={theme.warn} wrap="wrap">
+              <Text {...toneColor('warn')} bold wrap="wrap">
                 {enrollFlow.peerWarning}
               </Text>
             )}
           </Box>
         )}
         {enrollFlow.status === 'error' && (
-          <Text color={theme.error} wrap="wrap">
+          <Text {...toneColor('error')} bold wrap="wrap">
             {enrollFlow.message || ENROLLMENT_REFUSAL_COPY.capabilityOff}
           </Text>
         )}
         {revokeFlow.status === 'idle' && enrollFlow.status === 'idle' && (
-          <Text color={theme.muted}>
+          <Text {...toneColor('muted')} dimColor>
             j/k select · v revoke{showEnrollHint ? ' · e enroll this device' : ''}
             {onApproveLink !== undefined ? ' · J/K select link · a approve/discard link' : ''} · Esc
             back

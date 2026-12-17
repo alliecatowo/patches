@@ -1,6 +1,8 @@
 import { Text } from 'ink';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 
+import { toneProps } from '../theme/index.js';
+
 interface ErrorBoundaryProps {
   children: ReactNode;
   /** Shown instead of the subtree when it throws while rendering. */
@@ -30,7 +32,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   override render(): ReactNode {
     if (this.state.failed) {
       return (
-        <Text color="red">
+        <Text {...toneProps('error')} bold>
           {this.props.message ?? 'This screen could not be displayed. Press Esc to go back.'}
         </Text>
       );

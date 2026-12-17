@@ -7,7 +7,7 @@ import { helpSections, SCREEN_TITLES, type Binding, type Screen } from '../app/k
 import { useKeyLayer } from '../app/input.js';
 import { useContentSize } from '../app/layout.js';
 import type { ServerInfoState } from '../hooks/useServerInfo.js';
-import { theme } from '../theme/index.js';
+import { useToneProps } from '../theme/index.js';
 import { TUI_VERSION } from '../version.js';
 
 export interface HelpScreenProps {
@@ -67,6 +67,7 @@ export function HelpScreen({
   isActive,
   onClose,
 }: HelpScreenProps): ReactElement {
+  const toneColor = useToneProps();
   const content = useContentSize();
   const [offset, setOffset] = useState(0);
   const lines = buildLines(contextScreen);
@@ -114,8 +115,14 @@ export function HelpScreen({
       {/* One clipped line: a header that soft-wraps costs a row the layout has
           already budgeted, and everything below it slides. */}
       <Box height={1} flexShrink={0} overflow="hidden">
-        <Text color={theme.muted} wrap="truncate-end">
-          <Text color={theme.accent}>patches {TUI_VERSION}</Text> · {target} ·{' '}
+        <Text wrap="truncate-end">
+          <Text {...toneColor('accent')} bold>
+            patches {TUI_VERSION}
+          </Text>
+          <Text {...toneColor('muted')} dimColor>
+            {' '}
+            · {target} ·{' '}
+          </Text>
           <ServerSummary state={serverInfo} />
         </Text>
       </Box>
@@ -125,7 +132,7 @@ export function HelpScreen({
           if (line.kind === 'blank') return <Text key={key}> </Text>;
           if (line.kind === 'heading') {
             return (
-              <Text key={key} color={theme.accent} bold>
+              <Text key={key} {...toneColor('accent')} bold>
                 {line.text}
               </Text>
             );
@@ -133,16 +140,18 @@ export function HelpScreen({
           return (
             <Box key={key} flexShrink={0} height={1} overflow="hidden">
               <Box width={12} flexShrink={0}>
-                <Text color={theme.warn}>{line.keys}</Text>
+                <Text {...toneColor('warn')} bold>
+                  {line.keys}
+                </Text>
               </Box>
-              <Text color={theme.muted} wrap="truncate-end">
+              <Text {...toneColor('muted')} dimColor wrap="truncate-end">
                 {line.text}
               </Text>
             </Box>
           );
         })}
       </Box>
-      <Text color={theme.muted} wrap="truncate-end">
+      <Text {...toneColor('muted')} dimColor wrap="truncate-end">
         {`${String(effectiveOffset + window.length)}/${String(lines.length)} · j/k line · Space/PgDn page · ? or Esc close`}
       </Text>
     </Box>
@@ -151,13 +160,19 @@ export function HelpScreen({
 
 /** One line of "what is this node" — the reason the old `connect` splash existed. */
 function ServerSummary({ state }: { state: ServerInfoState }): ReactElement {
-  if (state.status === 'connecting') return <Text color={theme.warn}>connecting…</Text>;
+  const toneColor = useToneProps();
+  if (state.status === 'connecting') return <Text {...toneColor('warn')}>connecting…</Text>;
   if (state.status === 'error') {
-    return <Text color={theme.error}>offline — {state.error.title}</Text>;
+    return (
+      <Text {...toneColor('error')} bold>
+        offline — {state.error.title}
+        {state.error.hint === '' ? '' : ` ${state.error.hint}`}
+      </Text>
+    );
   }
   const serverTime = toDate(state.info.serverTime);
   return (
-    <Text color={theme.ok}>
+    <Text {...toneColor('ok')}>
       {state.info.instanceName} · {state.info.serverVersion} (protocol v
       {String(state.info.protocolVersion)}) · min client {state.info.minClientVersion} ·{' '}
       {serverTime?.toISOString() ?? 'unknown time'}

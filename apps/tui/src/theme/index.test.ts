@@ -1,5 +1,9 @@
+import { createElement } from 'react';
+import { Text } from 'ink';
+import { render } from 'ink-testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { terminalColorDepth } from './color-depth.js';
 import { BUILT_IN_THEMES } from './themes/registry.js';
 import {
   getActiveThemeDefinition,
@@ -7,7 +11,46 @@ import {
   setActiveTheme,
   theme,
   tone,
+  toneProps,
 } from './index.js';
+
+function hasColorSgr(frame: string): boolean {
+  let index = 0;
+  while (index < frame.length) {
+    if (frame.codePointAt(index) === 0x1b && frame[index + 1] === '[') {
+      let scan = index + 2;
+      while (
+        scan < frame.length &&
+        (frame[scan] === ';' || (frame[scan]! >= '0' && frame[scan]! <= '9'))
+      ) {
+        scan += 1;
+      }
+      if (frame[scan] === 'm') {
+        const params = frame
+          .slice(index + 2, scan)
+          .split(';')
+          .filter((part) => part !== '')
+          .map(Number);
+        for (const code of params) {
+          if (
+            (code >= 30 && code <= 37) ||
+            (code >= 40 && code <= 47) ||
+            (code >= 90 && code <= 97) ||
+            (code >= 100 && code <= 107) ||
+            code === 38 ||
+            code === 48
+          ) {
+            return true;
+          }
+        }
+        index = scan + 1;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return false;
+}
 
 describe('theme provider', () => {
   afterEach(() => {
@@ -47,21 +90,34 @@ describe('theme provider', () => {
     expect(theme.error).toBe('red');
   });
 
-  it('mono renders zero colour codes through tone(), even though it stays a concrete string through the legacy getters', () => {
+  it('mono renders zero colour codes through both tone() and legacy getters', () => {
     setActiveTheme(BUILT_IN_THEMES.mono);
     expect(tone('accent')).toBeUndefined();
     expect(tone('ok')).toBeUndefined();
     expect(tone('error')).toBeUndefined();
-    // The legacy getters must stay typed `string` for existing call sites, so mono still gets
-    // a fallback there rather than `undefined` — new code should call `tone()` instead.
-    expect(typeof theme.accent).toBe('string');
+    expect(toneProps('accent')).toEqual({});
+    // Legacy getters stay typed `string` (empty string) so Ink skips ANSI colour emission.
+    expect(theme.accent).toBe('');
+    expect(theme.muted).toBe('');
+    expect(theme.error).toBe('');
+    const { lastFrame } = render(
+      createElement(Text, { color: theme.accent, bold: true }, 'mono text'),
+    );
+    expect(hasColorSgr(lastFrame() ?? '')).toBe(false);
   });
 
-  it('tone() returns the literal hex for a paint theme and undefined for a delegated one', () => {
+  it('tone() and toneProps() return the literal hex for a paint theme and omit color for a delegated one', () => {
     setActiveTheme(BUILT_IN_THEMES.paper);
     expect(tone('accent')).toBe(BUILT_IN_THEMES.paper.colors.accent);
+    expect(toneProps('accent')).toEqual({ color: BUILT_IN_THEMES.paper.colors.accent });
     setActiveTheme(BUILT_IN_THEMES.terminal);
     expect(tone('accent')).toBeUndefined();
+    expect(toneProps('accent')).toEqual({});
+  });
+
+  it('terminalColorDepth returns 16 when NO_COLOR or TERM=dumb is set', () => {
+    expect(terminalColorDepth({ NO_COLOR: '1' })).toBe('16');
+    expect(terminalColorDepth({ TERM: 'dumb' })).toBe('16');
   });
 
   it('keeps MIN_TERMINAL_SIZE stable', () => {

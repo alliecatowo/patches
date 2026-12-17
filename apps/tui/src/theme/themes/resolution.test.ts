@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { BUILT_IN_THEMES } from './registry.js';
-import { resolveTheme, resolveThemeWithUserThemes } from './resolution.js';
+import { isNoColorEnv, resolveTheme, resolveThemeWithUserThemes } from './resolution.js';
 import { SEMANTIC_COLOR_TOKENS, type AnyThemeDefinition } from './types.js';
 
 describe('resolveTheme', () => {
@@ -47,6 +47,44 @@ describe('resolveTheme', () => {
   ] as const)('does not silently bypass unknown %s configuration', (input, source) => {
     const result = resolveTheme(input);
     expect(result).toMatchObject({ ok: false, source, invalidName: 'unknown' });
+  });
+
+  it('resolves mono from env when noColor is true and --theme is absent or blank', () => {
+    const fromEnv = resolveTheme({
+      envTheme: 'hacker',
+      localTheme: 'paper',
+      actorTheme: 'pastel',
+      noColor: true,
+    });
+    expect(fromEnv).toEqual({ ok: true, theme: BUILT_IN_THEMES.mono, source: 'env' });
+
+    const blankCli = resolveTheme({ cliTheme: '   ', envTheme: 'paper', noColor: true });
+    expect(blankCli).toEqual({ ok: true, theme: BUILT_IN_THEMES.mono, source: 'env' });
+  });
+
+  it('lets an explicit --theme override noColor', () => {
+    const result = resolveTheme({ cliTheme: 'paper', envTheme: 'hacker', noColor: true });
+    expect(result).toEqual({ ok: true, theme: BUILT_IN_THEMES.paper, source: 'cli' });
+  });
+});
+
+describe('isNoColorEnv', () => {
+  it('detects non-empty NO_COLOR and TERM=dumb per no-color.org', () => {
+    expect(isNoColorEnv({ NO_COLOR: '1' })).toBe(true);
+    expect(isNoColorEnv({ NO_COLOR: 'true' })).toBe(true);
+    expect(isNoColorEnv({ TERM: 'dumb' })).toBe(true);
+    expect(isNoColorEnv({ NO_COLOR: '' })).toBe(false);
+    expect(isNoColorEnv({ TERM: 'xterm-256color' })).toBe(false);
+    expect(isNoColorEnv({})).toBe(false);
+  });
+
+  it('applies unified FORCE_COLOR precedence consistently', () => {
+    expect(isNoColorEnv({ NO_COLOR: '1', FORCE_COLOR: '1' })).toBe(false);
+    expect(isNoColorEnv({ NO_COLOR: '1', FORCE_COLOR: '3' })).toBe(false);
+    expect(isNoColorEnv({ TERM: 'dumb', FORCE_COLOR: '1' })).toBe(false);
+    expect(isNoColorEnv({ NO_COLOR: '1', FORCE_COLOR: '0' })).toBe(true);
+    expect(isNoColorEnv({ NO_COLOR: '1', FORCE_COLOR: 'false' })).toBe(true);
+    expect(isNoColorEnv({ NO_COLOR: '1', FORCE_COLOR: '' })).toBe(true);
   });
 });
 

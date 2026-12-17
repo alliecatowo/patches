@@ -37,6 +37,7 @@ import { App } from './app/App.js';
 import { resolveEffectiveImageRenderMode } from './media/image-mode.js';
 import { FilePreferenceStore } from './preferences/store.js';
 import { installTerminalCleanup } from './terminal/cleanup.js';
+import { isNoColorEnv } from './theme/themes/resolution.js';
 import { checkForUpgrade, createFileUpgradeCache, isUpgradeCheckEnabled } from './upgrade/check.js';
 import { installUpgrade } from './upgrade/install.js';
 import { UpgradePrompt } from './upgrade/UpgradePrompt.js';
@@ -134,6 +135,7 @@ async function runTui(args: {
   insecure: boolean;
   plain: boolean;
   linear: boolean;
+  themeName?: string;
   noUpgradeCheck: boolean;
   visitTarget?: { handle: string; slug: string };
 }): Promise<number> {
@@ -151,15 +153,23 @@ async function runTui(args: {
   // Opened before `render()` — its one-time "no keyring available" warning (if any)
   // goes to a normal stderr, not the alternate screen (spec §37).
   const credentialStore = await openCredentialStore(createNodeIo(), process.env);
-  // `--plain`/`--linear` normalized into the env `App` already reads (`PATCHES_PLAIN`/
-  // `PATCHES_LINEAR`) rather than separate props — one source of truth for "is
-  // plain/linear mode on at startup" (spec §173, P12-118).
+  // `--plain`/`--linear`/`--theme` (and `NO_COLOR`/`TERM=dumb`) normalized into the env
+  // `App` already reads (`PATCHES_PLAIN`/`PATCHES_LINEAR`/`PATCHES_THEME`) rather than
+  // separate props — one source of truth for startup presentation modes (spec §173, P12-118).
+  const cliTheme = args.themeName?.trim();
+  const effectiveTheme =
+    cliTheme !== undefined && cliTheme !== ''
+      ? cliTheme
+      : isNoColorEnv(process.env)
+        ? 'mono'
+        : undefined;
   const env =
-    args.plain || args.linear
+    args.plain || args.linear || effectiveTheme !== undefined
       ? {
           ...process.env,
           ...(args.plain ? { PATCHES_PLAIN: '1' } : {}),
           ...(args.linear ? { PATCHES_LINEAR: '1' } : {}),
+          ...(effectiveTheme !== undefined ? { PATCHES_THEME: effectiveTheme } : {}),
         }
       : process.env;
 
