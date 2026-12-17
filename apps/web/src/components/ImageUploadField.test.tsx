@@ -117,7 +117,7 @@ describe('ImageUploadField', () => {
       />,
     );
 
-    const dropzone = screen.getByRole('button', { name: 'Avatar' });
+    const dropzone = screen.getByRole('button', { name: 'Upload or drag Avatar' });
     expect(dropzone).toHaveAttribute('aria-disabled', 'false');
 
     const input: HTMLInputElement = screen.getByLabelText('Avatar', { selector: 'input' });
@@ -147,7 +147,7 @@ describe('ImageUploadField', () => {
       );
       const input: HTMLInputElement = screen.getByLabelText('Avatar', { selector: 'input' });
       const clickSpy = vi.spyOn(input, 'click').mockImplementation(() => {});
-      const dropzone = screen.getByRole('button', { name: 'Avatar' });
+      const dropzone = screen.getByRole('button', { name: 'Upload or drag Avatar' });
 
       const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       dropzone.dispatchEvent(event);
@@ -155,8 +155,61 @@ describe('ImageUploadField', () => {
       expect(event.defaultPrevented).toBe(true);
       expect(clickSpy).toHaveBeenCalledTimes(1);
       expect(input).toHaveAttribute('tabindex', '-1');
+      expect(input).toHaveAttribute('aria-hidden', 'true');
     },
   );
+
+  it.each([' ', 'Enter'])('key %j is suppressed (no picker) while uploading', async (key) => {
+    mockCropImageToAspect.mockResolvedValue(new File(['c'], 'p.png', { type: 'image/png' }));
+    mockUploadMedia.mockImplementation(() => new Promise(() => {}));
+    render(
+      <ImageUploadField
+        aspect={1}
+        shape="avatar"
+        label="Avatar"
+        currentMediaId=""
+        onChange={vi.fn()}
+      />,
+    );
+    const input: HTMLInputElement = screen.getByLabelText('Avatar', { selector: 'input' });
+    const clickSpy = vi.spyOn(input, 'click').mockImplementation(() => {});
+    Object.defineProperty(input, 'files', {
+      value: [new File(['s'], 'p.jpg', { type: 'image/jpeg' })],
+    });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await screen.findByRole('progressbar');
+
+    const dropzone = screen.getByRole('button', { name: 'Upload or drag Avatar' });
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    dropzone.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(clickSpy).not.toHaveBeenCalled();
+    expect(dropzone).toHaveAttribute('tabindex', '-1');
+  });
+
+  it('gives each field instance unique ids', () => {
+    const { container } = render(
+      <>
+        <ImageUploadField
+          aspect={1}
+          shape="avatar"
+          label="Avatar"
+          currentMediaId=""
+          onChange={vi.fn()}
+        />
+        <ImageUploadField
+          aspect={1}
+          shape="avatar"
+          label="Avatar"
+          currentMediaId=""
+          onChange={vi.fn()}
+        />
+      </>,
+    );
+    const ids = [...container.querySelectorAll('[id]')].map((el) => el.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
 
   it('shows a remove button once a media id is set, and clears it on click', async () => {
     const onChange = vi.fn();

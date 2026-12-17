@@ -1,5 +1,5 @@
 import { describeError } from '@patches/client';
-import { useRef, useState, type DragEvent, type JSX } from 'react';
+import { useId, useRef, useState, type DragEvent, type JSX } from 'react';
 
 import { cropImageToAspect } from '../lib/imageCrop.js';
 import { uploadMedia } from '../lib/mediaUpload.js';
@@ -45,8 +45,11 @@ export function ImageUploadField({
   const [status, setStatus] = useState<'idle' | 'uploading' | 'error'>('idle');
   const [error, setError] = useState('');
 
-  const fieldId = `image-upload-${shape}`;
-  const labelId = `${fieldId}-label`;
+  // useId keeps ids unique when several fields (or two of the same shape) render together.
+  const baseId = useId();
+  const fieldId = `${baseId}-input`;
+  const labelId = `${baseId}-label`;
+  const actionId = `${baseId}-action`;
 
   const handleFile = (file: File | undefined): void => {
     if (!file) return;
@@ -85,11 +88,25 @@ export function ImageUploadField({
       <label id={labelId} htmlFor={fieldId}>
         {label}
       </label>
+      {/* Visually hidden action prefix: accessible name = "Upload or drag <label>". */}
+      <span
+        id={actionId}
+        style={{
+          position: 'absolute',
+          width: 1,
+          height: 1,
+          overflow: 'hidden',
+          clip: 'rect(0 0 0 0)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        Upload or drag
+      </span>
       <div
         className={`${styles['dropzone']} ${shapeClass ?? ''} ${dragActive ? (styles['dropzoneActive'] ?? '') : ''}`}
         role="button"
         tabIndex={status === 'uploading' ? -1 : 0}
-        aria-labelledby={labelId}
+        aria-labelledby={`${actionId} ${labelId}`}
         aria-disabled={status === 'uploading'}
         onClick={() => {
           if (status !== 'uploading') inputRef.current?.click();
