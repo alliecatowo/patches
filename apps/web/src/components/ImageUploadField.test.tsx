@@ -117,7 +117,7 @@ describe('ImageUploadField', () => {
       />,
     );
 
-    const dropzone = screen.getByRole('button', { name: /upload or drag avatar/i });
+    const dropzone = screen.getByRole('button', { name: 'Avatar' });
     expect(dropzone).toHaveAttribute('aria-disabled', 'false');
 
     const input: HTMLInputElement = screen.getByLabelText('Avatar', { selector: 'input' });
@@ -132,6 +132,31 @@ describe('ImageUploadField', () => {
     expect(dropzone).toHaveAttribute('aria-disabled', 'true');
     expect(input).toBeDisabled();
   });
+
+  it.each([' ', 'Enter'])(
+    'key %j on the dropzone prevents default and opens the picker once',
+    (key) => {
+      render(
+        <ImageUploadField
+          aspect={1}
+          shape="avatar"
+          label="Avatar"
+          currentMediaId=""
+          onChange={vi.fn()}
+        />,
+      );
+      const input: HTMLInputElement = screen.getByLabelText('Avatar', { selector: 'input' });
+      const clickSpy = vi.spyOn(input, 'click').mockImplementation(() => {});
+      const dropzone = screen.getByRole('button', { name: 'Avatar' });
+
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      dropzone.dispatchEvent(event);
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(input).toHaveAttribute('tabindex', '-1');
+    },
+  );
 
   it('shows a remove button once a media id is set, and clears it on click', async () => {
     const onChange = vi.fn();

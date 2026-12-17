@@ -46,6 +46,7 @@ export function ImageUploadField({
   const [error, setError] = useState('');
 
   const fieldId = `image-upload-${shape}`;
+  const labelId = `${fieldId}-label`;
 
   const handleFile = (file: File | undefined): void => {
     if (!file) return;
@@ -81,20 +82,23 @@ export function ImageUploadField({
 
   return (
     <div className={styles['wrap']}>
-      <label htmlFor={fieldId}>{label}</label>
+      <label id={labelId} htmlFor={fieldId}>
+        {label}
+      </label>
       <div
         className={`${styles['dropzone']} ${shapeClass ?? ''} ${dragActive ? (styles['dropzoneActive'] ?? '') : ''}`}
         role="button"
         tabIndex={status === 'uploading' ? -1 : 0}
-        aria-label={`Upload or drag ${label.toLowerCase()}`}
+        aria-labelledby={labelId}
         aria-disabled={status === 'uploading'}
         onClick={() => {
           if (status !== 'uploading') inputRef.current?.click();
         }}
         onKeyDown={(event) => {
-          if (status !== 'uploading' && (event.key === 'Enter' || event.key === ' ')) {
+          if (event.key === 'Enter' || event.key === ' ') {
+            // Space would otherwise scroll the page; Enter/Space activate the picker once.
             event.preventDefault();
-            inputRef.current?.click();
+            if (status !== 'uploading') inputRef.current?.click();
           }
         }}
         onDragOver={(event: DragEvent<HTMLDivElement>) => {
@@ -119,6 +123,10 @@ export function ImageUploadField({
       <input
         ref={inputRef}
         id={fieldId}
+        // The dropzone is the single accessible control (same name via aria-labelledby);
+        // keep the hidden input out of the tab order and accessibility tree.
+        tabIndex={-1}
+        aria-hidden="true"
         className={styles['hiddenInput']}
         type="file"
         accept="image/jpeg,image/png,image/webp"
