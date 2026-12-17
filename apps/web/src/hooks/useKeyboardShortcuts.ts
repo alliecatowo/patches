@@ -2,10 +2,10 @@ import { useEffect, useRef } from 'react';
 
 export type ShortcutMap = Record<string, (event: KeyboardEvent) => void>;
 
-function isTypingTarget(target: EventTarget | null): boolean {
+function isFormInputTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
 /**
@@ -28,7 +28,7 @@ export function useKeyboardShortcuts(shortcuts: ShortcutMap, enabled = true): vo
     if (!enabled) return;
     const handler = (event: KeyboardEvent): void => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isTypingTarget(event.target)) return;
+      if (isFormInputTarget(event.target)) return;
       const handlerFn = shortcutsRef.current[event.key];
       if (handlerFn) {
         event.preventDefault();
