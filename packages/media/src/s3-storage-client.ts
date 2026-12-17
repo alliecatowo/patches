@@ -38,11 +38,12 @@ export interface S3StorageClientOptions {
  */
 export class S3StorageClient implements StorageClient {
   private readonly client: S3Client;
+  private readonly putSigner: S3Client;
   private readonly bucket: string;
 
   constructor(options: S3StorageClientOptions) {
     this.bucket = options.bucket;
-    this.client = new S3Client({
+    const config = {
       endpoint: options.endpoint,
       region: options.region,
       forcePathStyle: options.forcePathStyle ?? true,
@@ -50,7 +51,11 @@ export class S3StorageClient implements StorageClient {
         accessKeyId: options.accessKeyId,
         secretAccessKey: options.secretAccessKey,
       },
-    });
+    };
+    this.client = new S3Client(config);
+    // The browser supplies the body later. The SDK otherwise signs the CRC32 of zero
+    // bytes (#693). Keep normal request and response checksums on the data client.
+    this.putSigner = new S3Client({ ...config, requestChecksumCalculation: 'WHEN_REQUIRED' });
   }
 
   async presignPut(key: string, options: PresignPutOptions): Promise<PresignPutResult> {
@@ -60,7 +65,7 @@ export class S3StorageClient implements StorageClient {
       ContentType: options.contentType,
       ContentLength: options.contentLength,
     });
-    const url = await getSignedUrl(this.client, command, {
+    const url = await getSignedUrl(this.putSigner, command, {
       expiresIn: options.expiresInSeconds,
       // `Content-Length` is signed automatically once set on the command; `Content-Type`
       // is NOT — S3's presigner unconditionally treats it as unsignable unless explicitly
