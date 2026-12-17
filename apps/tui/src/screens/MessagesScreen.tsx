@@ -209,6 +209,17 @@ export interface MessagesScreenProps {
    * for this, so this reuses the one key the ribbon already promises does this everywhere.
    */
   refreshToken?: number | undefined;
+  /**
+   * Notifies the shell whenever this screen enters or leaves an open conversation thread
+   * (or unmounts), so background mailbox polling skips the thread being read live.
+   */
+  onActiveConversationChange?: ((conversationId: string | undefined) => void) | undefined;
+  /**
+   * Bumped whenever a background mailbox drain commits durable unread in the vault, so
+   * this screen reloads per-conversation local unread counts immediately without waiting
+   * for the next conversation-list poll.
+   */
+  localUnreadRefreshToken?: number | undefined;
 }
 
 interface Page<T> {
@@ -507,6 +518,8 @@ export function MessagesScreen({
   conversationListPollMs = TUI_CONVERSATION_LIST_POLL_MS,
   onReadStateChanged,
   refreshToken,
+  onActiveConversationChange,
+  localUnreadRefreshToken,
 }: MessagesScreenProps): ReactElement {
   const { rows } = useContentSize();
   const { isRawModeSupported } = useStdin();
@@ -547,9 +560,8 @@ export function MessagesScreen({
   // value only matters once a drain has run; before that `typingEdges` is empty anyway.
   const [drainTickMs, setDrainTickMs] = useState<number>(0);
   // P19-018: conversation ids marked read locally this session, so the list badge
-  // clears without waiting for the next `ListConversations` poll tick to land. Never
-  // removed once set, same as `NotificationsScreen`'s `readOverride` — a conversation
-  // only gets less unread by the caller opening it, and a fresh poll re-fetches for real.
+  // clears without waiting for the next `ListConversations` poll tick to land. Pruned
+  // automatically if durable vault unread later rises above zero for that conversation.
   const [readOverrideIds, setReadOverrideIds] = useState<ReadonlySet<string>>(new Set());
   // P19-017: bumped on a `conversationListPollMs` interval while the list is open and
   // this screen is active, so `useKeysetList` re-fetches page 1 without resetting its
@@ -559,11 +571,32 @@ export function MessagesScreen({
 
   const onReadStateChangedRef = useRef(onReadStateChanged);
   const clearConversationUnreadRef = useRef(clearConversationUnread);
+  const onActiveConversationChangeRef = useRef(onActiveConversationChange);
+  const reportedActiveConversationRef = useRef<string | undefined>(undefined);
   // Refs may not be written during render (react-hooks/refs); sync before effects run.
   useLayoutEffect(() => {
     onReadStateChangedRef.current = onReadStateChanged;
     clearConversationUnreadRef.current = clearConversationUnread;
+    onActiveConversationChangeRef.current = onActiveConversationChange;
   });
+
+  const activeThreadConversationId =
+    view === 'thread' && conversationId !== '' ? conversationId : undefined;
+  useLayoutEffect(() => {
+    if (activeThreadConversationId !== undefined) {
+      reportedActiveConversationRef.current = activeThreadConversationId;
+      onActiveConversationChangeRef.current?.(activeThreadConversationId);
+    } else if (reportedActiveConversationRef.current !== undefined) {
+      reportedActiveConversationRef.current = undefined;
+      onActiveConversationChangeRef.current?.(undefined);
+    }
+    return () => {
+      if (reportedActiveConversationRef.current !== undefined) {
+        reportedActiveConversationRef.current = undefined;
+        onActiveConversationChangeRef.current?.(undefined);
+      }
+    };
+  }, [activeThreadConversationId]);
 
   // Marks the open conversation read exactly once per open: keyed only on
   // `conversationId`, so re-renders, polling ticks, and prop changes never re-fire it,
@@ -620,12 +653,13 @@ export function MessagesScreen({
   );
 
   // #383: this device's durable per-conversation unread, merged against the server count
-  // for the badge. Rebuilt whenever the visible list or the bound vault loader changes;
-  // no vault-backed sender means `conversationUnread` is undefined and the map stays
-  // empty (server count used as-is).
+  // for the badge. Rebuilt whenever the visible list, the bound vault loader, or the
+  // background-drain refresh token changes; no vault-backed sender means
+  // `conversationUnread` is undefined and the map stays empty (server count used as-is).
+  const listVisible = view === 'list';
   const [localUnreadMap, setLocalUnreadMap] = useState<ReadonlyMap<string, number>>(new Map());
   useEffect(() => {
-    if (conversationUnread === undefined) return;
+    if (conversationUnread === undefined || !listVisible) return;
     let cancelled = false;
     void (async () => {
       const entries = new Map<string, number>();
@@ -641,11 +675,23 @@ export function MessagesScreen({
       }
       if (cancelled) return;
       setLocalUnreadMap(entries);
+      // A previously read conversation that later receives new mail in the background
+      // must resurface its durable unread count rather than stay masked by `readOverrideIds`.
+      setReadOverrideIds((current) => {
+        let next: Set<string> | undefined;
+        for (const id of current) {
+          if ((entries.get(id) ?? 0) > 0) {
+            if (next === undefined) next = new Set(current);
+            next.delete(id);
+          }
+        }
+        return next ?? current;
+      });
     })();
     return () => {
       cancelled = true;
     };
-  }, [conversationUnread, conversations.items]);
+  }, [conversationUnread, conversations.items, listVisible, localUnreadRefreshToken]);
 
   // P19-017 / ADR 0032: the conversation list refreshes on `conversationListPollMs`
   // while it is the visible, focused list — not while a thread or the transcript

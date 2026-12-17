@@ -126,6 +126,17 @@ export interface E2eeRuntimeOptions {
   readonly quarantineStore?: QuarantineStore | undefined;
 }
 
+export interface PollMailboxFilter {
+  readonly conversationId?: string | undefined;
+  readonly countUnread?: boolean | undefined;
+  /** Optional predicate for envelopes to leave queued/unacknowledged (e.g., an active open thread). */
+  readonly skip?: ((conversationId: string) => boolean) | undefined;
+  /** Optional cancellation predicate checked across page, envelope, commit, and ack boundaries. */
+  readonly stopped?: (() => boolean) | undefined;
+  /** Invoked strictly after `commitReceive` durably commits a fresh peer unread increment. */
+  readonly onCommitted?: ((conversationId: string) => void) | undefined;
+}
+
 /** Default own-roster refresh cadence (issue #277) — matches the mailbox poll cadence
  * order of magnitude without adding a refresh round trip to every single send/receive. */
 const DEFAULT_ROSTER_REFRESH_INTERVAL_MS = 30_000;
@@ -507,27 +518,39 @@ export class E2eeSessionRuntime {
    * content-free, surfaced as a `quarantined` row, persisted durably, acknowledged, and
    * drained past — bounded at `MAX_QUARANTINED_PER_DRAIN` per pass.
    */
-  pollMailbox(filter?: {
-    readonly conversationId?: string | undefined;
-    readonly countUnread?: boolean | undefined;
-  }): Promise<PollResult> {
+  pollMailbox(filter?: PollMailboxFilter): Promise<PollResult> {
     return this.exclusive(() => this.pollMailboxLocked(filter));
   }
 
-  private async pollMailboxLocked(filter?: {
-    readonly conversationId?: string | undefined;
-    readonly countUnread?: boolean | undefined;
-  }): Promise<PollResult> {
+  private async pollMailboxLocked(filter?: PollMailboxFilter): Promise<PollResult> {
+    const stopped = filter?.stopped;
+    const skip = filter?.skip;
+    const onCommitted = filter?.onCommitted;
+    if (stopped?.() === true) {
+      return { rows: [] };
+    }
     // Issue #277: keeps this device's own roster converging on the mailbox poll cadence
     // too, not only on send — the responder half of X3DH (`establishResponderSession`)
     // binds `identity.ownRoster` into the handshake it verifies exactly like the
     // initiator half does.
-    await this.ensureFreshOwnRoster();
+    try {
+      await this.ensureFreshOwnRoster();
+    } catch (caught) {
+      if (stopped?.() === true) return { rows: [] };
+      throw caught;
+    }
+    if (stopped?.() === true) {
+      return { rows: [] };
+    }
     try {
       await this.sessions.load();
     } catch {
+      if (stopped?.() === true) return { rows: [] };
       // The session index is local state: fail-stop without acknowledging anything.
       return { rows: [], error: E2EE_RECEIVE_UNAVAILABLE_COPY };
+    }
+    if (stopped?.() === true) {
+      return { rows: [] };
     }
     const conversationFilter = filter?.conversationId;
     const countUnread = filter?.countUnread === true;
@@ -538,6 +561,7 @@ export class E2eeSessionRuntime {
     let error: string | undefined;
     let quarantinedThisDrain = 0;
     for (;;) {
+      if (stopped?.() === true) break;
       let page: Awaited<ReturnType<E2eeMailboxTransport['listMailboxPage']>>;
       try {
         // #152: ask the node to filter server-side when this poll is scoped to one
@@ -546,21 +570,38 @@ export class E2eeSessionRuntime {
         // filter (e.g. in tests), not as the primary filtering mechanism anymore.
         page = await this.mailboxTransport.listMailboxPage(cursor, conversationFilter);
       } catch {
-        error = 'Could not fetch new encrypted messages.';
+        if (stopped?.() !== true) {
+          error = 'Could not fetch new encrypted messages.';
+        }
         break;
       }
+      if (stopped?.() === true) break;
       for (const envelope of page.envelopes) {
+        if (stopped?.() === true) break;
         if (conversationFilter !== undefined && envelope.conversationId !== conversationFilter) {
           // Not this thread's mail: leave it queued (unacknowledged) so its own
           // conversation drains it in order when opened.
           continue;
         }
+        if (skip?.(envelope.conversationId) === true) {
+          // Skipped (e.g. active open thread): leave it queued (unacknowledged) so the
+          // foreground thread drains it in reading mode.
+          continue;
+        }
         try {
-          const result = await this.processEnvelope(envelope, countUnread);
+          const result = await this.processEnvelope(envelope, countUnread, {
+            skip,
+            stopped,
+            onCommitted,
+          });
+          if (result.stopped) break;
+          if (result.skipped) continue;
           if (result.row !== undefined) rows.push(result.row);
           if (result.control !== undefined) controls.push(result.control);
+          if (stopped?.() === true) break;
           acknowledged.push(envelope.envelopeId);
         } catch (caught) {
+          if (stopped?.() === true) break;
           if (isReplayDuplicate(caught)) {
             // Already processed and committed before a lost ack — safe to acknowledge
             // again so the mailbox drains; nothing is rendered twice.
@@ -587,7 +628,9 @@ export class E2eeSessionRuntime {
           const reason = quarantineReasonFor(caught);
           const row = { kind: 'quarantined', id: envelope.envelopeId, reason } as const;
           try {
+            if (stopped?.() === true) break;
             await this.persistNotice(envelope.conversationId, row);
+            if (stopped?.() === true) break;
             await this.quarantineStore.record({
               envelopeId: envelope.envelopeId,
               conversationId: envelope.conversationId,
@@ -595,6 +638,7 @@ export class E2eeSessionRuntime {
               atMs: this.nowMs(),
             });
           } catch {
+            if (stopped?.() === true) break;
             // The quarantine could not be recorded: leave the envelope unacknowledged rather
             // than skipping it with no local trace that anything was skipped at all.
             error = E2EE_RECEIVE_UNAVAILABLE_COPY;
@@ -602,13 +646,14 @@ export class E2eeSessionRuntime {
           }
           quarantinedThisDrain += 1;
           rows.push(row);
+          if (stopped?.() === true) break;
           acknowledged.push(envelope.envelopeId);
         }
       }
-      if (error !== undefined || page.nextCursor === '') break;
+      if (stopped?.() === true || error !== undefined || page.nextCursor === '') break;
       cursor = page.nextCursor;
     }
-    if (acknowledged.length > 0) {
+    if (acknowledged.length > 0 && stopped?.() !== true) {
       try {
         await this.mailboxTransport.acknowledge(acknowledged);
       } catch {
@@ -654,7 +699,31 @@ export class E2eeSessionRuntime {
   private async processEnvelope(
     envelope: E2eeMailboxEnvelopeLike,
     countUnread: boolean,
-  ): Promise<{ row: InboxRow | undefined; control: E2eeControlEvent | undefined }> {
+    hooks?: {
+      readonly skip?: ((conversationId: string) => boolean) | undefined;
+      readonly stopped?: (() => boolean) | undefined;
+      readonly onCommitted?: ((conversationId: string) => void) | undefined;
+    },
+  ): Promise<{
+    row: InboxRow | undefined;
+    control: E2eeControlEvent | undefined;
+    stopped?: boolean;
+    skipped?: boolean;
+  }> {
+    const stopped = hooks?.stopped;
+    const skip = hooks?.skip;
+    const onCommitted = hooks?.onCommitted;
+    const aborted = (): { row: undefined; control: undefined; stopped: true } => ({
+      row: undefined,
+      control: undefined,
+      stopped: true,
+    });
+    const skipped = (): { row: undefined; control: undefined; skipped: true } => ({
+      row: undefined,
+      control: undefined,
+      skipped: true,
+    });
+    if (stopped?.() === true) return aborted();
     const sentByViewer = envelope.senderActorId === this.identity.actorId;
     const senderLabel = sentByViewer ? 'you' : `@${envelope.senderActorId}`;
     if (
@@ -662,6 +731,8 @@ export class E2eeSessionRuntime {
       envelope.frankingTag?.profile === undefined ||
       envelope.frankingTag.profile === ''
     ) {
+      if (stopped?.() === true) return aborted();
+      if (skip?.(envelope.conversationId) === true) return skipped();
       return {
         row: await this.persistNotice(envelope.conversationId, {
           kind: 'undisplayable',
@@ -684,6 +755,7 @@ export class E2eeSessionRuntime {
       envelope.senderDeviceId,
     );
     const peer = await this.localReceiveStep(() => this.sessions.withLegacy(baseId));
+    if (stopped?.() === true) return aborted();
 
     const open = (
       state: DoubleRatchetState,
@@ -751,7 +823,9 @@ export class E2eeSessionRuntime {
     let openedKey: string | undefined;
     let sawSession = false;
     for (const entry of candidates) {
+      if (stopped?.() === true) return aborted();
       const state = await this.localReceiveStep(() => this.vault.getSession(entry.key));
+      if (stopped?.() === true) return aborted();
       if (state === undefined) continue;
       sawSession = true;
       opened = open(state, message);
@@ -771,10 +845,12 @@ export class E2eeSessionRuntime {
       initialSetup !== undefined &&
       handshakeId !== undefined
     ) {
+      if (stopped?.() === true) return aborted();
       const setup = initialSetup;
       const initiatorRoster = await this.localReceiveStep(() =>
         this.mailboxTransport.loadPeerRoster(setup.senderActorId),
       );
+      if (stopped?.() === true) return aborted();
       // Issue #278: a rotated signed prekey may still be named by an initial message an
       // initiator sealed just before rotation reached them — `loadStoredEnrollment` (not the
       // in-memory `this.identity`, which never carries retained material) is the source of
@@ -782,6 +858,7 @@ export class E2eeSessionRuntime {
       const storedForRetainedKeys = await this.localReceiveStep(() =>
         loadStoredEnrollment(this.vault, this.nowMs()),
       );
+      if (stopped?.() === true) return aborted();
       const established = establishResponderSession({
         identity: this.identity,
         setup,
@@ -798,6 +875,8 @@ export class E2eeSessionRuntime {
         openedKey = freshHandshake.key;
       }
     }
+    if (stopped?.() === true) return aborted();
+    if (skip?.(envelope.conversationId) === true) return skipped();
     if (!initialSetup && !sawSession) {
       // No session yet and nothing to bootstrap from: never guess.
       return {
@@ -858,6 +937,7 @@ export class E2eeSessionRuntime {
     const key = openedKey;
     const advanced = opened.state;
     const { row } = outcome;
+    let committedUnread = false;
     await this.localReceiveStep(async () => {
       const records = new Map<string, Uint8Array>();
       const conversationId = envelope.conversationId;
@@ -897,6 +977,7 @@ export class E2eeSessionRuntime {
         }
       }
       await this.sessions.commitReceive(key, advanced, records, peerUpdate);
+      committedUnread = records.has(unreadRecordKey(conversationId));
     });
 
     // ADR 0020 §5: the one-time private key answers exactly one handshake. Removed only now,
@@ -904,11 +985,36 @@ export class E2eeSessionRuntime {
     // place so the handshake can still be re-derived on retry; a crash after commit but before
     // this removal at worst leaves one already-spent key on disk, which the next attempt to use
     // it fails harmlessly (there is no un-derived session left for it to open).
-    if (consumedOneTimePreKeyId !== undefined) {
-      await this.consumeOneTimePreKey(consumedOneTimePreKeyId);
-    }
-    for (const evictedKey of evictedKeys) {
-      await this.localReceiveStep(() => this.vault.deleteSession(evictedKey));
+    try {
+      if (consumedOneTimePreKeyId !== undefined) {
+        if (stopped?.() === true) {
+          this.identity = {
+            ...this.identity,
+            oneTimePreKeys: this.identity.oneTimePreKeys.filter(
+              (prekey) => prekey.id !== consumedOneTimePreKeyId,
+            ),
+          };
+        } else {
+          try {
+            await this.consumeOneTimePreKey(consumedOneTimePreKeyId);
+          } catch (caught) {
+            if (stopped?.() !== true) throw caught;
+          }
+        }
+      }
+      for (const evictedKey of evictedKeys) {
+        if (stopped?.() === true) break;
+        try {
+          await this.localReceiveStep(() => this.vault.deleteSession(evictedKey));
+        } catch (caught) {
+          if (stopped?.() !== true) throw caught;
+          break;
+        }
+      }
+    } finally {
+      if (committedUnread && stopped?.() !== true) {
+        onCommitted?.(envelope.conversationId);
+      }
     }
 
     return outcome;
