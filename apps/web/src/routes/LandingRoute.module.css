@@ -206,6 +206,7 @@
 
 .page h2::before {
   content: '## ';
+  content: '## ' / '';
   color: var(--accent);
 }
 

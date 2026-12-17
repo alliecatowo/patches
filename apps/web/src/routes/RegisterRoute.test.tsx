@@ -1,13 +1,16 @@
+import { Code, ConnectError } from '@connectrpc/connect';
 import type { PatchesApi } from '@patches/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const mockRegister = vi.fn();
 
 vi.mock('../api/client.js', () => ({
   api: {
     node: { getNodePolicy: vi.fn().mockResolvedValue({ policy: undefined }) },
-    auth: { getAuthPolicy: vi.fn().mockResolvedValue({}), register: vi.fn() },
+    auth: { getAuthPolicy: vi.fn().mockResolvedValue({}), register: mockRegister },
     privacy: { acknowledgePrivacyNotice: vi.fn() },
   } as unknown as PatchesApi,
   establishSession: vi.fn(),
@@ -52,11 +55,41 @@ describe('RegisterRoute invite links', () => {
     expect(screen.getByRole('button', { name: 'Create account' })).toBeDisabled();
   });
 
+  afterEach(() => {
+    mockRegister.mockReset();
+  });
+
   it('leaves the field empty and quiet without a link', () => {
     renderAt('/register');
     expect(screen.getByLabelText('Invite code')).toHaveValue('');
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Create account' })).toHaveAttribute(
+      'aria-describedby',
+      'reg-submit-hint',
+    );
     fireEvent.blur(screen.getByLabelText('Invite code'));
     expect(screen.getByRole('alert')).toHaveTextContent('Enter the invite code');
+  });
+
+  it('announces and focuses the top-level error alert when registration fails', async () => {
+    mockRegister.mockRejectedValue(new ConnectError('invite code not found', Code.NotFound));
+    renderAt('/register?invite=SYNTH-INVALID-00');
+
+    fireEvent.change(screen.getByLabelText('Handle'), { target: { value: 'synth_user' } });
+    fireEvent.change(screen.getByLabelText('Email'), {
+      target: { value: 'synth-user@example.test' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'not-a-secret-00' } });
+    fireEvent.click(screen.getByLabelText('I have read the privacy notice'));
+
+    const submit = screen.getByRole('button', { name: 'Create account' });
+    expect(submit).toBeEnabled();
+    expect(submit).not.toHaveAttribute('aria-describedby');
+    fireEvent.click(submit);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveAttribute('id', 'reg-error');
+    expect(alert).toHaveTextContent('invite code not found');
+    await waitFor(() => expect(document.activeElement).toBe(alert));
   });
 });

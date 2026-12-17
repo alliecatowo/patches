@@ -119,8 +119,10 @@ describe('GitHubLoginButton (P15-005)', () => {
     await screen.findByText('ABCD-1234');
 
     await advance(5_000);
-    expect(await screen.findByText(/expired/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /sign in with github/i })).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/expired/i);
+    const trigger = screen.getByRole('button', { name: /sign in with github/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it('shows a terminal message and resets to idle on DENIED', async () => {
@@ -133,21 +135,29 @@ describe('GitHubLoginButton (P15-005)', () => {
     await screen.findByText('ABCD-1234');
 
     await advance(5_000);
-    expect(await screen.findByText(/denied/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /sign in with github/i })).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/denied/i);
+    const trigger = screen.getByRole('button', { name: /sign in with github/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
   });
 
-  it('stops polling once Cancel is clicked', async () => {
+  it('focuses the status panel on start, stops polling and restores trigger focus on Cancel', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockBeginGitHubLogin.mockResolvedValue(BEGIN_RESPONSE);
     mockPollGitHubLogin.mockResolvedValue({ status: GitHubLoginStatus.PENDING });
 
     renderButton();
+    expect(document.activeElement).toBe(document.body);
     fireEvent.click(screen.getByRole('button', { name: /sign in with github/i }));
-    await screen.findByText('ABCD-1234');
+
+    const statusPanel = await screen.findByRole('status');
+    expect(statusPanel).toHaveTextContent('ABCD-1234');
+    expect(document.activeElement).toBe(statusPanel);
 
     fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
-    expect(screen.getByRole('button', { name: /sign in with github/i })).toBeInTheDocument();
+    const trigger = screen.getByRole('button', { name: /sign in with github/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
 
     await advance(20_000);
     expect(mockPollGitHubLogin).not.toHaveBeenCalled();

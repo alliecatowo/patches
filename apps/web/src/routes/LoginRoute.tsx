@@ -1,7 +1,7 @@
 import { describeError } from '@patches/client';
 import { PasswordAuthMode } from '@patches/proto/es';
 import { useQuery } from '@tanstack/react-query';
-import { useState, type FormEvent, type JSX } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, establishSession } from '../api/client.js';
@@ -21,6 +21,10 @@ export function LoginRoute(): JSX.Element {
   // P15-003: an explicit toggle, not auto-selected even when PASSWORD_AUTH is off — a
   // recovery code is a fallback path a viewer reaches for on purpose, never the default.
   const [useRecovery, setUseRecovery] = useState(false);
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
+  const recoveryInputRef = useRef<HTMLInputElement>(null);
+  const pendingModeFocusRef = useRef(false);
 
   // P15-002: read before rendering the password field — a node with PASSWORD_AUTH=off never
   // gets to see it, not merely a disabled one. Defaults to "password allowed" while loading/on
@@ -57,16 +61,39 @@ export function LoginRoute(): JSX.Element {
   const showRecovery = useRecovery || passwordAuthOff;
   const mutation = showRecovery ? recoveryMutation : loginMutation;
 
+  useEffect(() => {
+    if (mutation.isError) {
+      errorRef.current?.focus();
+    }
+  }, [mutation.isError, mutation.error, mutation.submittedAt]);
+
+  useEffect(() => {
+    if (!pendingModeFocusRef.current) return;
+    pendingModeFocusRef.current = false;
+    if (showRecovery) {
+      recoveryInputRef.current?.focus();
+    } else {
+      passwordInputRef.current?.focus();
+    }
+  }, [showRecovery]);
+
   const onSubmit = (event: FormEvent): void => {
     event.preventDefault();
     mutation.mutate();
+  };
+
+  const onToggleRecovery = (): void => {
+    loginMutation.reset();
+    recoveryMutation.reset();
+    pendingModeFocusRef.current = true;
+    setUseRecovery((v) => !v);
   };
 
   return (
     <div className={styles['wrap']}>
       <h1>Sign in</h1>
       {mutation.isError ? (
-        <p className={styles['error']}>
+        <p id="login-error" ref={errorRef} tabIndex={-1} role="alert" className={styles['error']}>
           {describeError(mutation.error, { context: 'credentials' }).message}
         </p>
       ) : null}
@@ -78,6 +105,8 @@ export function LoginRoute(): JSX.Element {
             value={emailOrHandle}
             onChange={(e) => setEmailOrHandle(e.target.value)}
             autoComplete="username"
+            aria-invalid={mutation.isError || undefined}
+            aria-describedby={mutation.isError ? 'login-error' : undefined}
             required
           />
         </div>
@@ -86,9 +115,12 @@ export function LoginRoute(): JSX.Element {
             <label htmlFor="login-recovery-code">Recovery code</label>
             <input
               id="login-recovery-code"
+              ref={recoveryInputRef}
               value={recoveryCode}
               onChange={(e) => setRecoveryCode(e.target.value)}
               autoComplete="off"
+              aria-invalid={mutation.isError || undefined}
+              aria-describedby={mutation.isError ? 'login-error' : undefined}
               required
             />
           </div>
@@ -97,10 +129,13 @@ export function LoginRoute(): JSX.Element {
             <label htmlFor="login-password">Password</label>
             <input
               id="login-password"
+              ref={passwordInputRef}
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password"
+              aria-invalid={mutation.isError || undefined}
+              aria-describedby={mutation.isError ? 'login-error' : undefined}
               required
             />
           </div>
@@ -113,24 +148,22 @@ export function LoginRoute(): JSX.Element {
               : 'Sign in'}
         </button>
       </form>
-      <p className={styles['switchLink']}>or</p>
-      <PasskeyLoginButton />
-      {authPolicyQuery.data?.githubAuth ? <GitHubLoginButton /> : null}
-      {authPolicyQuery.data?.oidcProviders.map((provider) => (
-        <OidcLoginButton key={provider.id} provider={provider} />
-      ))}
-      <DeviceLinkButton />
       {!passwordAuthOff ? (
         <p className={styles['switchLink']}>
-          <button
-            type="button"
-            className={styles['linkButton']}
-            onClick={() => setUseRecovery((v) => !v)}
-          >
+          <button type="button" className={styles['linkButton']} onClick={onToggleRecovery}>
             {useRecovery ? 'Use a password instead' : 'Use a recovery code instead'}
           </button>
         </p>
       ) : null}
+      <p className={styles['switchLink']}>or</p>
+      <div className={styles['altAuthGroup']}>
+        <PasskeyLoginButton />
+        {authPolicyQuery.data?.githubAuth ? <GitHubLoginButton /> : null}
+        {authPolicyQuery.data?.oidcProviders.map((provider) => (
+          <OidcLoginButton key={provider.id} provider={provider} />
+        ))}
+        <DeviceLinkButton />
+      </div>
       <p className={styles['switchLink']}>
         No account? <Link to="/register">Register with an invite code</Link>
       </p>

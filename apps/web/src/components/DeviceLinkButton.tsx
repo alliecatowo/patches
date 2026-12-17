@@ -33,6 +33,10 @@ export function DeviceLinkButton(): JSX.Element {
   const [expired, setExpired] = useState(false);
   const cancelledRef = useRef(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  const hadLinkRef = useRef(false);
 
   const clearScheduledPoll = useCallback(() => {
     if (timeoutRef.current !== null) {
@@ -122,9 +126,33 @@ export function DeviceLinkButton(): JSX.Element {
     beginMutation.reset();
   };
 
+  const isActive = link !== null;
+
+  useEffect(() => {
+    if (isActive) {
+      hadLinkRef.current = true;
+      panelRef.current?.focus();
+    } else if (hadLinkRef.current) {
+      hadLinkRef.current = false;
+      triggerRef.current?.focus();
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    if (beginMutation.isError) {
+      errorRef.current?.focus();
+    }
+  }, [beginMutation.isError, beginMutation.error, beginMutation.submittedAt]);
+
   if (link) {
     return (
-      <div>
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        role="status"
+        aria-live="polite"
+        className={styles['deviceCodePanel']}
+      >
         <p>In a terminal where you&rsquo;re already signed in, run:</p>
         <p>
           <code>patches approve {link.userCode}</code>
@@ -139,15 +167,19 @@ export function DeviceLinkButton(): JSX.Element {
   return (
     <div>
       {expired ? (
-        <p className={styles['error']}>That code expired before it was approved. Try again.</p>
+        <p tabIndex={-1} role="alert" className={styles['error']}>
+          That code expired before it was approved. Try again.
+        </p>
       ) : null}
       {beginMutation.isError ? (
-        <p className={styles['error']}>
+        <p ref={errorRef} tabIndex={-1} role="alert" className={styles['error']}>
           {describeError(beginMutation.error, { context: 'credentials' }).message}
         </p>
       ) : null}
       <button
+        ref={triggerRef}
         type="button"
+        className={styles['secondaryButton']}
         onClick={() => beginMutation.mutate()}
         disabled={beginMutation.isPending}
       >

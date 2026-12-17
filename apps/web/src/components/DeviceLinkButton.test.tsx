@@ -114,21 +114,29 @@ describe('DeviceLinkButton (P15-005)', () => {
     await screen.findByText(/patches approve ABCD-1234/);
 
     await advance(5_000);
-    expect(await screen.findByText(/expired/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /approve from your terminal/i })).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/expired/i);
+    const trigger = screen.getByRole('button', { name: /approve from your terminal/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
   });
 
-  it('stops polling once Cancel is clicked', async () => {
+  it('moves focus to the status panel on start and restores focus to the trigger on Cancel', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockBeginDeviceLink.mockResolvedValue(BEGIN_RESPONSE);
     mockPollDeviceLink.mockResolvedValue({ status: DeviceLinkStatus.PENDING });
 
     renderButton();
+    expect(document.activeElement).toBe(document.body);
     fireEvent.click(screen.getByRole('button', { name: /approve from your terminal/i }));
-    await screen.findByText(/patches approve ABCD-1234/);
+
+    const statusPanel = await screen.findByRole('status');
+    expect(statusPanel).toHaveTextContent(/patches approve ABCD-1234/);
+    expect(document.activeElement).toBe(statusPanel);
 
     fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
-    expect(screen.getByRole('button', { name: /approve from your terminal/i })).toBeInTheDocument();
+    const trigger = screen.getByRole('button', { name: /approve from your terminal/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
 
     await advance(20_000);
     expect(mockPollDeviceLink).not.toHaveBeenCalled();

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type JSX } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api } from '../api/client.js';
@@ -237,12 +237,22 @@ function DemoCallToAction(): JSX.Element {
 
 function InstallCommand(): JSX.Element {
   const [copied, setCopied] = useState(false);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
+    },
+    [],
+  );
 
   function copy(): void {
     navigator.clipboard.writeText(TUI_INSTALL_COMMAND).then(
       () => {
+        if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
         setCopied(true);
-        setTimeout(() => {
+        resetTimerRef.current = setTimeout(() => {
+          resetTimerRef.current = null;
           setCopied(false);
         }, 2000);
       },
@@ -268,6 +278,9 @@ function InstallCommand(): JSX.Element {
       <button type="button" className={styles['copy']} onClick={copy}>
         {copied ? 'Copied' : 'Copy install command'}
       </button>
+      <span className="visually-hidden" role="status" aria-live="polite">
+        {copied ? 'Install command copied.' : ''}
+      </span>
     </div>
   );
 }
@@ -282,6 +295,16 @@ function InviteRequestForm(): JSX.Element {
   const [contact, setContact] = useState('');
   const [message, setMessage] = useState('');
   const [state, setState] = useState<InviteState>({ kind: 'idle' });
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  const statusRef = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (state.kind === 'error') {
+      errorRef.current?.focus();
+    } else if (state.kind === 'sent') {
+      statusRef.current?.focus();
+    }
+  }, [state]);
 
   function submit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -307,7 +330,7 @@ function InviteRequestForm(): JSX.Element {
 
   if (state.kind === 'sent') {
     return (
-      <p className={styles['thanks']} role="status">
+      <p ref={statusRef} tabIndex={-1} className={styles['thanks']} role="status">
         Thanks. Your request is saved. If there is room, an invite will arrive by email.
       </p>
     );
@@ -323,6 +346,8 @@ function InviteRequestForm(): JSX.Element {
         autoComplete="email"
         maxLength={254}
         value={contact}
+        aria-invalid={state.kind === 'error' || undefined}
+        aria-describedby={state.kind === 'error' ? 'invite-error' : undefined}
         onChange={(event) => {
           setContact(event.target.value);
         }}
@@ -343,7 +368,7 @@ function InviteRequestForm(): JSX.Element {
         {state.kind === 'sending' ? 'Sending…' : 'Request an invite'}
       </button>
       {state.kind === 'error' ? (
-        <p className={styles['error']} role="alert">
+        <p id="invite-error" ref={errorRef} tabIndex={-1} className={styles['error']} role="alert">
           {state.message}
         </p>
       ) : null}

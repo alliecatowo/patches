@@ -1,5 +1,5 @@
 import { describeError } from '@patches/client';
-import { useState, type FormEvent, type JSX } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
 import { api } from '../api/client.js';
@@ -17,6 +17,9 @@ export function PasswordResetRoute(): JSX.Element {
   const [code, setCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [requested, setRequested] = useState(false);
+  const requestErrorRef = useRef<HTMLParagraphElement>(null);
+  const resetErrorRef = useRef<HTMLParagraphElement>(null);
+  const codeInputRef = useRef<HTMLInputElement>(null);
 
   const requestMutation = useAbortableMutation({
     mutationFn: (_variables: void, signal) => api.auth.requestPasswordReset({ email }, { signal }),
@@ -27,6 +30,24 @@ export function PasswordResetRoute(): JSX.Element {
       api.auth.resetPassword({ code, newPassword }, { signal }),
     onSuccess: () => void navigate('/login', { replace: true }),
   });
+
+  useEffect(() => {
+    if (requested) {
+      codeInputRef.current?.focus();
+    }
+  }, [requested]);
+
+  useEffect(() => {
+    if (requestMutation.isError) {
+      requestErrorRef.current?.focus();
+    }
+  }, [requestMutation.isError, requestMutation.error, requestMutation.submittedAt]);
+
+  useEffect(() => {
+    if (resetMutation.isError) {
+      resetErrorRef.current?.focus();
+    }
+  }, [resetMutation.isError, resetMutation.error, resetMutation.submittedAt]);
 
   const requestReset = (event: FormEvent): void => {
     event.preventDefault();
@@ -47,7 +68,15 @@ export function PasswordResetRoute(): JSX.Element {
             use password recovery.
           </p>
           {requestMutation.isError ? (
-            <p className={styles['error']}>{describeError(requestMutation.error).message}</p>
+            <p
+              id="reset-request-error"
+              ref={requestErrorRef}
+              tabIndex={-1}
+              role="alert"
+              className={styles['error']}
+            >
+              {describeError(requestMutation.error).message}
+            </p>
           ) : null}
           <form onSubmit={requestReset}>
             <div className={styles['field']}>
@@ -58,6 +87,8 @@ export function PasswordResetRoute(): JSX.Element {
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
                 autoComplete="email"
+                aria-invalid={requestMutation.isError || undefined}
+                aria-describedby={requestMutation.isError ? 'reset-request-error' : undefined}
                 required
               />
             </div>
@@ -73,16 +104,27 @@ export function PasswordResetRoute(): JSX.Element {
             new password.
           </p>
           {resetMutation.isError ? (
-            <p className={styles['error']}>{describeError(resetMutation.error).message}</p>
+            <p
+              id="reset-confirm-error"
+              ref={resetErrorRef}
+              tabIndex={-1}
+              role="alert"
+              className={styles['error']}
+            >
+              {describeError(resetMutation.error).message}
+            </p>
           ) : null}
           <form onSubmit={resetPassword}>
             <div className={styles['field']}>
               <label htmlFor="reset-code">Reset code</label>
               <input
                 id="reset-code"
+                ref={codeInputRef}
                 value={code}
                 onChange={(event) => setCode(event.target.value)}
                 autoComplete="one-time-code"
+                aria-invalid={resetMutation.isError || undefined}
+                aria-describedby={resetMutation.isError ? 'reset-confirm-error' : undefined}
                 required
               />
             </div>
@@ -94,6 +136,8 @@ export function PasswordResetRoute(): JSX.Element {
                 value={newPassword}
                 onChange={(event) => setNewPassword(event.target.value)}
                 autoComplete="new-password"
+                aria-invalid={resetMutation.isError || undefined}
+                aria-describedby={resetMutation.isError ? 'reset-confirm-error' : undefined}
                 required
               />
             </div>

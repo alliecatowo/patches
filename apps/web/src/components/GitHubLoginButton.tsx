@@ -56,6 +56,10 @@ export function GitHubLoginButton({
   const [copied, setCopied] = useState(false);
   const cancelledRef = useRef(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  const hadLinkRef = useRef(false);
 
   const clearScheduledPoll = useCallback(() => {
     if (timeoutRef.current !== null) {
@@ -172,9 +176,38 @@ export function GitHubLoginButton({
     );
   };
 
+  const isActive = link !== null;
+
+  useEffect(() => {
+    if (isActive) {
+      hadLinkRef.current = true;
+      panelRef.current?.focus();
+    } else if (hadLinkRef.current) {
+      hadLinkRef.current = false;
+      triggerRef.current?.focus();
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    if (beginMutation.isError) {
+      errorRef.current?.focus();
+    }
+  }, [beginMutation.isError, beginMutation.error, beginMutation.submittedAt]);
+
+  const buttonClassName =
+    mode === 'link'
+      ? `${styles['secondaryButton'] ?? ''} ${styles['secondaryButtonInline'] ?? ''}`.trim()
+      : styles['secondaryButton'];
+
   if (link) {
     return (
-      <div>
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        role="status"
+        aria-live="polite"
+        className={styles['deviceCodePanel']}
+      >
         <p>
           Go to{' '}
           <a href={link.verificationUri} target="_blank" rel="noreferrer">
@@ -198,18 +231,24 @@ export function GitHubLoginButton({
   return (
     <div>
       {terminal === 'expired' ? (
-        <p className={styles['error']}>That code expired before it was used. Try again.</p>
+        <p tabIndex={-1} role="alert" className={styles['error']}>
+          That code expired before it was used. Try again.
+        </p>
       ) : null}
       {terminal === 'denied' ? (
-        <p className={styles['error']}>Sign-in was denied on GitHub. Try again.</p>
+        <p tabIndex={-1} role="alert" className={styles['error']}>
+          Sign-in was denied on GitHub. Try again.
+        </p>
       ) : null}
       {beginMutation.isError ? (
-        <p className={styles['error']}>
+        <p ref={errorRef} tabIndex={-1} role="alert" className={styles['error']}>
           {describeError(beginMutation.error, { context: 'credentials' }).message}
         </p>
       ) : null}
       <button
+        ref={triggerRef}
         type="button"
+        className={buttonClassName}
         onClick={() => beginMutation.mutate()}
         disabled={beginMutation.isPending}
       >
