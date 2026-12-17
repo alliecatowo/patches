@@ -804,22 +804,29 @@ export class E2eeSessionRuntime {
       if (row.kind !== 'message') {
         const notice = await prepareInboxNotice(this.vault, conversationId, row);
         if (notice !== undefined) records.set(inboxNoticeKey(conversationId), notice);
-      } else if (!row.sentByViewer) {
+      } else {
         const existing = await loadInboundMessages(this.vault, conversationId);
         if (!existing.some((record) => record.id === row.id)) {
           records.set(
             inboundRecordKey(conversationId),
             encodeInboundMessages(
               mergeInboundMessages(existing, [
-                { id: row.id, senderLabel: row.senderLabel, body: row.body },
+                {
+                  id: row.id,
+                  senderLabel: row.senderLabel,
+                  body: row.body,
+                  ...(row.sentByViewer ? { sentByViewer: true } : {}),
+                },
               ]),
             ),
           );
-          const prior = (await loadUnread(this.vault, conversationId)) ?? 0;
-          records.set(
-            unreadRecordKey(conversationId),
-            encodeUnread(Math.min(prior + 1, 0xffffffff)),
-          );
+          if (!row.sentByViewer) {
+            const prior = (await loadUnread(this.vault, conversationId)) ?? 0;
+            records.set(
+              unreadRecordKey(conversationId),
+              encodeUnread(Math.min(prior + 1, 0xffffffff)),
+            );
+          }
         }
       }
       await this.sessions.commitReceive(key, advanced, records, peerUpdate);

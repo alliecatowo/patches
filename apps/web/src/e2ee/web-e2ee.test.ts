@@ -6,14 +6,32 @@
  */
 import 'fake-indexeddb/auto';
 
+import { create } from '@bufbuild/protobuf';
 import { E2EE_PROTOCOL } from '@patches/crypto';
 import type { VerifiedCertifiedDevice, VerifiedRosterSnapshot } from '@patches/crypto';
+import { ActorSchema } from '@patches/proto/es';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { clearActorSession, setActorSession } from '../api/session.js';
+import { approveLinkOffer, beginDeviceLinkOffer, pollLinkedEnrollment } from './device-link.js';
+import { enrollThisDevice, loadStoredEnrollment } from './enrollment.js';
 import type { LocalDeviceIdentity } from './local-identity.js';
 import { E2eeNotEnrolledError } from './runtime.js';
+import { E2eeSessionRuntime } from './runtime-session.js';
+import {
+  createFakeE2eeNode,
+  fakeMessagingMailboxTransport,
+  fakeMessagingSendTransport,
+  fakeTransport,
+  registerMessagingDevice,
+  type FakeE2eeNode,
+} from './test-support.js';
 import { createWebE2eeManager, WEB_E2EE_COPY, WebE2eeUnavailableError } from './web-e2ee.js';
-import { IndexedDbRatchetVaultStore, type RatchetSessionVault } from './vault.js';
+import {
+  createRatchetSessionVault,
+  IndexedDbRatchetVaultStore,
+  type RatchetSessionVault,
+} from './vault.js';
 import type { E2eeApiSurface } from './transports.js';
 
 /** setActor never reaches the network on this path (no stored enrollment), but the
@@ -533,5 +551,307 @@ describe('WebE2eeManager — expired device certificate (P2-C1)', () => {
     const manager = createWebE2eeManager({ api: fakeApi });
     await manager.setActor(actor);
     expect(manager.getStatus()).toEqual({ kind: 'enrolled' });
+  });
+});
+
+/** Exposes a `FakeE2eeNode` through the Connect `E2eeApiSurface` `WebE2eeManager` consumes. */
+function apiForFakeNode(node: FakeE2eeNode): E2eeApiSurface {
+  return {
+    e2ee: {
+      getIdentityRoot: ({ actorId }: { actorId: string }) =>
+        Promise.resolve({ identityRoot: node.rootByActor.get(actorId) }),
+      getDeviceRoster: ({ actorId }: { actorId: string }) => {
+        const served = node.rosterByActor.get(actorId);
+        return Promise.resolve({
+          roster: served?.roster,
+          certificates: served?.certificates ?? [],
+        });
+      },
+      listMailboxEnvelopes: async ({
+        deviceId,
+        cursor,
+        conversationId,
+      }: {
+        deviceId: string;
+        cursor: string;
+        limit: number;
+        conversationId: string;
+      }) => {
+        const transport = fakeMessagingMailboxTransport({ node, deviceId });
+        const page = await transport.listMailboxPage(
+          cursor,
+          conversationId === '' ? undefined : conversationId,
+        );
+        return {
+          envelopes: page.envelopes,
+          page: { nextCursor: page.nextCursor },
+        };
+      },
+      acknowledgeEnvelopes: async ({
+        deviceId,
+        envelopeIds,
+      }: {
+        deviceId: string;
+        envelopeIds: readonly string[];
+      }) => {
+        const transport = fakeMessagingMailboxTransport({ node, deviceId });
+        await transport.acknowledge(envelopeIds);
+        return {};
+      },
+    },
+  } as unknown as E2eeApiSurface;
+}
+
+describe('WebE2eeManager — two-device own-device echo & background unread durability', () => {
+  afterEach(() => {
+    clearActorSession();
+  });
+
+  it('persists own-device echoes drained in background across reload without incrementing unread, and keeps peer unread accurate through confirmRead', async () => {
+    const now = (): number => Date.now();
+    const node = createFakeE2eeNode();
+    const actorA = freshActorId();
+    const actorB = freshActorId();
+    const conv = 'conv-two-device-bg-unread';
+
+    // 1. Enroll Device 1 (A1) and Peer B (B1), then link Device 2 (A2) into the browser origin vault.
+    const transportA1 = fakeTransport({ actorId: actorA, node });
+    const vaultA1 = await createRatchetSessionVault({
+      account: { origin: 'https://device-1.example', actorId: actorA },
+    });
+    await enrollThisDevice({ actorId: actorA, transport: transportA1, vault: vaultA1, nowMs: now });
+    const storedA1Initial = await loadStoredEnrollment(vaultA1, now());
+    if (storedA1Initial === undefined) throw new Error('test setup: A1 must be enrolled');
+    registerMessagingDevice(node, storedA1Initial.identity);
+
+    const transportB1 = fakeTransport({ actorId: actorB, node });
+    const vaultB1 = await createRatchetSessionVault({
+      account: { origin: 'https://peer-b.example', actorId: actorB },
+    });
+    await enrollThisDevice({ actorId: actorB, transport: transportB1, vault: vaultB1, nowMs: now });
+    const storedB1 = await loadStoredEnrollment(vaultB1, now());
+    if (storedB1 === undefined) throw new Error('test setup: B1 must be enrolled');
+    registerMessagingDevice(node, storedB1.identity);
+
+    const transportA2 = fakeTransport({ actorId: actorA, node });
+    const vaultA2Setup = await createRatchetSessionVault({
+      account: { origin: location.origin, actorId: actorA },
+    });
+    const begin = await beginDeviceLinkOffer({
+      actorId: actorA,
+      transport: transportA2,
+      vault: vaultA2Setup,
+      nowMs: now,
+    });
+    await approveLinkOffer({
+      actorId: actorA,
+      linkId: begin.linkId,
+      transport: transportA1,
+      vault: vaultA1,
+      nowMs: now,
+    });
+    expect(
+      await pollLinkedEnrollment({
+        actorId: actorA,
+        transport: transportA2,
+        vault: vaultA2Setup,
+        nowMs: now,
+      }),
+    ).toBe('enrolled');
+    const storedA2 = await loadStoredEnrollment(vaultA2Setup, now());
+    if (storedA2 === undefined) throw new Error('test setup: A2 must be enrolled');
+    registerMessagingDevice(node, storedA2.identity);
+    vaultA2Setup.close();
+
+    const storedA1 = await loadStoredEnrollment(vaultA1, now());
+    if (storedA1 === undefined) throw new Error('test setup: A1 must remain enrolled');
+
+    const runtimeA1 = new E2eeSessionRuntime({
+      vault: vaultA1,
+      identity: storedA1.identity,
+      sendTransport: fakeMessagingSendTransport({
+        node,
+        actorId: actorA,
+        deviceId: storedA1.identity.deviceId,
+        participantActorIds: [actorA, actorB],
+        nowMs: now,
+      }),
+      mailboxTransport: fakeMessagingMailboxTransport({
+        node,
+        deviceId: storedA1.identity.deviceId,
+        nowMs: now,
+      }),
+      transport: transportA1,
+      refreshIntervalMs: 0,
+      nowMs: now,
+    });
+    const runtimeB1 = new E2eeSessionRuntime({
+      vault: vaultB1,
+      identity: storedB1.identity,
+      sendTransport: fakeMessagingSendTransport({
+        node,
+        actorId: actorB,
+        deviceId: storedB1.identity.deviceId,
+        participantActorIds: [actorA, actorB],
+        nowMs: now,
+      }),
+      mailboxTransport: fakeMessagingMailboxTransport({
+        node,
+        deviceId: storedB1.identity.deviceId,
+        nowMs: now,
+      }),
+      transport: transportB1,
+      refreshIntervalMs: 0,
+      nowMs: now,
+    });
+
+    const nodeApi = apiForFakeNode(node);
+    setActorSession(create(ActorSchema, { id: actorA }));
+
+    try {
+      // 2. Device 1 sends to Peer B; Device 2 drains in background outside any open thread.
+      await runtimeA1.send(conv, 'hello from device 1', 'req-a1-1');
+      expect(node.mailboxesByDevice.get(storedA2.identity.deviceId) ?? []).toHaveLength(1);
+
+      const manager1 = createWebE2eeManager({ api: nodeApi });
+      await manager1.setActor({ id: actorA });
+      expect(manager1.getStatus()).toEqual({ kind: 'enrolled' });
+      const unreadListener1 = vi.fn();
+      manager1.subscribeUnread(unreadListener1);
+
+      await manager1.pollBackground(
+        actorA,
+        () => undefined,
+        () => false,
+      );
+      // Mailbox is drained and ACKed, yet own-device echo never increments unread or notifies.
+      expect(node.mailboxesByDevice.get(storedA2.identity.deviceId) ?? []).toHaveLength(0);
+      expect(await manager1.getUnreadCount(conv)).toBeUndefined();
+      expect(unreadListener1).not.toHaveBeenCalled();
+
+      // Reload (close vault and open a fresh WebE2eeManager instance).
+      await manager1.setActor(null);
+      const manager2 = createWebE2eeManager({ api: nodeApi });
+      await manager2.setActor({ id: actorA });
+      expect(manager2.getStatus()).toEqual({ kind: 'enrolled' });
+      expect(await manager2.getUnreadCount(conv)).toBeUndefined();
+
+      const firstOpen = await manager2.poll(conv, actorA, () => false);
+      expect(firstOpen.failed).toBe(false);
+      expect(firstOpen.rows).toEqual([
+        expect.objectContaining({
+          kind: 'message',
+          senderLabel: 'you',
+          body: 'hello from device 1',
+          sentByViewer: true,
+        }),
+      ]);
+      expect(await manager2.getUnreadCount(conv)).toBeUndefined();
+
+      // 3. Peer B replies; Device 2 drains in background and reloads -> unread === 1.
+      const peerDrain = await runtimeB1.pollMailbox({ conversationId: conv });
+      expect(peerDrain.error).toBeUndefined();
+      await runtimeB1.send(conv, 'reply from peer B', 'req-b1-1');
+
+      const unreadListener2 = vi.fn();
+      manager2.subscribeUnread(unreadListener2);
+      await manager2.pollBackground(
+        actorA,
+        () => undefined,
+        () => false,
+      );
+      expect(unreadListener2).toHaveBeenCalledTimes(1);
+      expect(await manager2.getUnreadCount(conv)).toBe(1);
+
+      await manager2.setActor(null);
+      const manager3 = createWebE2eeManager({ api: nodeApi });
+      await manager3.setActor({ id: actorA });
+      expect(await manager3.getUnreadCount(conv)).toBe(1);
+
+      const secondOpen = await manager3.poll(conv, actorA, () => false);
+      expect(secondOpen.failed).toBe(false);
+      expect(secondOpen.rows).toEqual([
+        expect.objectContaining({
+          kind: 'message',
+          senderLabel: 'you',
+          body: 'hello from device 1',
+          sentByViewer: true,
+        }),
+        expect.objectContaining({
+          kind: 'message',
+          senderLabel: `@${actorB}`,
+          body: 'reply from peer B',
+          sentByViewer: false,
+        }),
+      ]);
+
+      // An own-device echo arriving between poll() and confirmRead() must NOT stall clearing unread.
+      await runtimeA1.send(conv, 'follow-up from device 1', 'req-a1-2');
+      const unreadListener3 = vi.fn();
+      manager3.subscribeUnread(unreadListener3);
+      await manager3.pollBackground(
+        actorA,
+        () => undefined,
+        () => false,
+      );
+      expect(unreadListener3).not.toHaveBeenCalled();
+      expect(await manager3.getUnreadCount(conv)).toBe(1);
+
+      await secondOpen.confirmRead(() => true);
+      expect(await manager3.getUnreadCount(conv)).toBe(0);
+      expect(unreadListener3).toHaveBeenCalledTimes(1);
+
+      // Reload confirms 0 unread and all three messages are durable.
+      await manager3.setActor(null);
+      const manager4 = createWebE2eeManager({ api: nodeApi });
+      await manager4.setActor({ id: actorA });
+      expect(await manager4.getUnreadCount(conv)).toBe(0);
+
+      // 4. Conversely, a newer peer message arriving between poll() and confirmRead() retains unread.
+      await runtimeB1.send(conv, 'second reply from peer B', 'req-b1-2');
+      await manager4.pollBackground(
+        actorA,
+        () => undefined,
+        () => false,
+      );
+      expect(await manager4.getUnreadCount(conv)).toBe(1);
+
+      const thirdOpen = await manager4.poll(conv, actorA, () => false);
+      expect(thirdOpen.rows.map((row) => (row.kind === 'message' ? row.body : ''))).toEqual([
+        'hello from device 1',
+        'reply from peer B',
+        'follow-up from device 1',
+        'second reply from peer B',
+      ]);
+
+      await runtimeB1.send(conv, 'third reply from peer B', 'req-b1-3');
+      await manager4.pollBackground(
+        actorA,
+        () => undefined,
+        () => false,
+      );
+      expect(await manager4.getUnreadCount(conv)).toBe(2);
+
+      // Stale watermark: confirmRead retains unread because a newer peer message is unrendered.
+      await thirdOpen.confirmRead(() => true);
+      expect(await manager4.getUnreadCount(conv)).toBe(2);
+
+      // Rendering the newer peer message then confirms read cleanly to 0.
+      const fourthOpen = await manager4.poll(conv, actorA, () => false);
+      expect(fourthOpen.rows.map((row) => (row.kind === 'message' ? row.body : ''))).toEqual([
+        'hello from device 1',
+        'reply from peer B',
+        'follow-up from device 1',
+        'second reply from peer B',
+        'third reply from peer B',
+      ]);
+      await fourthOpen.confirmRead(() => true);
+      expect(await manager4.getUnreadCount(conv)).toBe(0);
+
+      await manager4.setActor(null);
+    } finally {
+      vaultA1.close();
+      vaultB1.close();
+    }
   });
 });

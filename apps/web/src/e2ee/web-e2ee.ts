@@ -35,7 +35,11 @@ import { logger } from '../lib/log.js';
 
 import type { InboxMessageRow, InboxRow } from './runtime.js';
 import { E2eeNotEnrolledError } from './runtime.js';
-import { inboundMessageRow, loadInboundMessages } from './inbound-messages.js';
+import {
+  inboundMessageRow,
+  loadInboundMessages,
+  type InboundMessageRecord,
+} from './inbound-messages.js';
 import { loadInboxNotices } from './inbox-notices.js';
 import { clearUnread, loadUnread } from './conversation-unread.js';
 import {
@@ -654,17 +658,18 @@ class WebE2eeManager {
       if (stopped()) throw new E2eeNotEnrolledError();
       const merged = mergeOwnMessages(own, inbound.map(inboundMessageRow));
       const seen = new Set(merged.map((row) => row.id));
-      const watermark = inbound.at(-1)?.id;
+      const watermark = latestPeerInboundId(inbound);
       return {
         rows: [...merged, ...notices.filter((row) => !seen.has(row.id))],
         failed,
         confirmRead: (isCurrent) =>
           this.enqueue(async () => {
             if (!isCurrent() || !isBound()) return;
-            const latest = (await loadInboundMessages(vault, conversationId)).at(-1)?.id;
+            const latest = latestPeerInboundId(await loadInboundMessages(vault, conversationId));
             const unread = await loadUnread(vault, conversationId);
-            // A newer receive belongs to the next rendered snapshot. In the meantime
+            // A newer peer receive belongs to the next rendered snapshot. In the meantime
             // retain the count, even when this snapshot included some of its messages.
+            // Own-device echoes never increment unread, so they never stall clearing it.
             if (latest !== watermark || unread === 0 || !isCurrent() || !isBound()) return;
             await clearUnread(vault, conversationId);
             this.notifyUnread();
@@ -844,6 +849,15 @@ class WebE2eeManager {
     }
     return this.runtime;
   }
+}
+
+/** Latest peer-sent inbound envelope id; own-device echoes never increment unread. */
+function latestPeerInboundId(records: readonly InboundMessageRecord[]): string | undefined {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index];
+    if (record !== undefined && record.sentByViewer !== true) return record.id;
+  }
+  return undefined;
 }
 
 export type WebE2ee = WebE2eeManager;
