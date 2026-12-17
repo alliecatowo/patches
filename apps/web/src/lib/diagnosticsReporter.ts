@@ -4,6 +4,7 @@ import {
   DIAGNOSTICS_SCREENSHOT_MAX_CHARS,
   MAX_DIAGNOSTICS_BREADCRUMBS,
   MAX_DIAGNOSTICS_BUNDLE_BYTES,
+  pathToRoutePattern,
   redactDiagnosticsText,
   type DiagnosticsBundle,
 } from '@patches/domain';
@@ -52,6 +53,17 @@ function redactedBreadcrumbDetail(detail: string): string {
   return redactDiagnosticsText(detail).slice(0, DIAGNOSTICS_BREADCRUMB_DETAIL_MAX_CHARS);
 }
 
+/** Older route crumbs have the same sequence prefix but contain a literal pathname. */
+function breadcrumbDetail(kind: WebBreadcrumb['kind'], detail: string): string {
+  if (kind !== 'route') return redactedBreadcrumbDetail(detail);
+
+  const match = /^#([0-9]{1,16}) (\/[^?#\s]*)/u.exec(detail);
+  const sequence = Number(match?.[1]);
+  const path = match?.[2];
+  if (!Number.isSafeInteger(sequence) || sequence < 1 || path === undefined) return '/:unknown';
+  return `#${String(sequence)} ${pathToRoutePattern(path)}`;
+}
+
 export function recordWebBreadcrumb(
   kind: WebBreadcrumb['kind'],
   detail: string,
@@ -60,7 +72,7 @@ export function recordWebBreadcrumb(
   breadcrumbs.push({
     at,
     kind,
-    detail: redactedBreadcrumbDetail(detail),
+    detail: breadcrumbDetail(kind, detail),
   });
   if (breadcrumbs.length > RING_CAPACITY) {
     breadcrumbs = breadcrumbs.slice(breadcrumbs.length - RING_CAPACITY);
@@ -134,7 +146,7 @@ function safeSessionStorage(): Storage | undefined {
  */
 function parsePersistedBreadcrumbs(
   raw: string,
-): { crumbs: WebBreadcrumb[]; routeCounter: number } | undefined {
+): { crumbs: WebBreadcrumb[]; routeCounter: number; normalizedRoutes: boolean } | undefined {
   if (raw.length > PERSISTED_MAX_CHARS) return undefined;
   let parsed: unknown;
   try {
@@ -151,6 +163,7 @@ function parsePersistedBreadcrumbs(
   }
   if (!Array.isArray(crumbs)) return undefined;
   const restored: WebBreadcrumb[] = [];
+  let normalizedRoutes = false;
   for (const crumb of crumbs) {
     if (typeof crumb !== 'object' || crumb === null) return undefined;
     const { at, kind, detail } = crumb as Record<string, unknown>;
@@ -159,13 +172,11 @@ function parsePersistedBreadcrumbs(
     // Re-redact on restore (B-171): a mirror written by a build that predates redact-on-write
     // (or any other path that bypassed it) must never widen what a fresh capture would have
     // stored — restoring is not a way around the same rules a live write goes through.
-    restored.push({
-      at,
-      kind,
-      detail: redactedBreadcrumbDetail(detail),
-    });
+    const safeDetail = breadcrumbDetail(kind, detail);
+    if (kind === 'route' && safeDetail !== detail) normalizedRoutes = true;
+    restored.push({ at, kind, detail: safeDetail });
   }
-  return { crumbs: restored.slice(-RING_CAPACITY), routeCounter };
+  return { crumbs: restored.slice(-RING_CAPACITY), routeCounter, normalizedRoutes };
 }
 
 /** Seeds the ring with the previous page load's (validated) trail so a reload keeps it. */
@@ -184,6 +195,7 @@ function restorePersistedBreadcrumbs(): void {
   if (persisted === undefined) return;
   routeCounter = Math.max(routeCounter, persisted.routeCounter);
   breadcrumbs = [...persisted.crumbs, ...breadcrumbs].slice(-RING_CAPACITY);
+  if (persisted.normalizedRoutes) flushWebBreadcrumbsToSessionStorage();
 }
 
 /**

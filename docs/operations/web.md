@@ -240,6 +240,13 @@ reduces the live `location.pathname` to the same route _shape_ `router.tsx` defi
 Any failure to send (unreachable endpoint, missing `sendBeacon`/`fetch`, a thrown
 serialization error) is swallowed — this must never surface a user-visible error or toast.
 
+## Route breadcrumbs in issue reports
+
+Web issue reports record the screen type, route sequence, and time. Route templates such as
+`/messages/:id` and `/page/:handle/:slug` replace identifying path segments before storage or
+download. Existing tab breadcrumbs are converted on restore. Review report text and
+screenshots for private details before sharing them publicly.
+
 ## The CORS coupling
 
 The Connect edge's CORS allow-list (`WEB_ORIGINS`, ADR 0016 §6, `apps/server/src/
