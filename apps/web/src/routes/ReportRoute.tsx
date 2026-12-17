@@ -11,10 +11,7 @@ export function ReportRoute(): ReactElement {
   return (
     <main className={styles['page']}>
       <h1>Report an issue</h1>
-      <p className={styles['lede']}>
-        Bug, janky flow, or a feature you wish existed — anything counts. Diagnostics are attached
-        automatically; nothing you type is required.
-      </p>
+      <p className={styles['lede']}>Download a copy of your report to share when you’re online.</p>
       <IssueReporter variant="inline" autoOpen />
     </main>
   );

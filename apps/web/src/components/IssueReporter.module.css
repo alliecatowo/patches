@@ -119,16 +119,6 @@
   cursor: pointer;
 }
 
-.primaryButton:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.success {
-  color: var(--ok, green);
-  font-size: 0.85rem;
-}
-
 .failure p {
   color: var(--danger, red);
   font-size: 0.85rem;

@@ -5,10 +5,10 @@ issue" chip, mounted once in `RootLayout` so it is persistent on every route) bo
 build the same redacted diagnostics bundle, but **B-151 made the two clients diverge
 in how the bundle leaves the device** — there is no longer one shared delivery path:
 
-| Client | Delivery                                                                                                                                                                                                                                                                                                                   |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TUI    | `POST`s the bundle to the **issues-ingest** Cloudflare Worker, which opens a labeled GitHub issue (see below).                                                                                                                                                                                                             |
-| Web    | Local-save only (B-151, `apps/web/src/components/IssueReporter.tsx:162,304-311`) — no network call, no v0 report backend for web (spec §194). Downloads `patches-report.json` to the device and best-effort copies the JSON to the clipboard; the user attaches it manually at the GitHub issues URL printed in the modal. |
+| Client | Delivery                                                                                                                                            |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TUI    | `POST`s the bundle to the **issues-ingest** Cloudflare Worker, which opens a labeled GitHub issue (see below).                                      |
+| Web    | Downloads `patches-report.json` locally. From the open form, this works offline. The user can attach the file to a new GitHub issue once connected. |
 
 Reporting is not reserved for hard failures — bugs, jank and feature ideas all belong
 here; the web route error boundary additionally auto-opens the modal (it replaces the
@@ -30,13 +30,16 @@ layout, so its instance is the single reporter on screen).
 
 ## Web: local save
 
-Web never calls the Worker (there is no `VITE_PATCHES_REPORT_URL` — that override was
-removed with the network path). `IssueReporter.tsx`'s `saveReport()` always resolves:
-it builds the bundle, triggers a browser download of `patches-report.json`, and races
-a best-effort clipboard copy against a deadline so a slow/blocked clipboard can never
-hang the flow. Both outcomes point the user at
-`https://github.com/alliecatowo/patches/issues` to attach the file (or paste the
-clipboard copy) by hand.
+Open **Report an issue**, add an optional description, then choose **Download
+report**. The file includes the description and the redacted app details. The
+browser handles the download, and the dialog points to where the user can open
+a GitHub issue and attach the file once connected.
+
+The form only requests a local download. It can do this when the connection
+drops after the form opens. If creating the download fails, the form keeps the
+description and lets the user try again. The Playwright check in
+`apps/web/e2e/issue-report.spec.ts` goes offline before entering a description,
+then verifies that Chromium downloads a file containing it.
 
 ### Changing the target repo (TUI path only)
 
@@ -99,9 +102,9 @@ re-redacted again on restore so a mirror written by an older build can never wid
 fresh capture would have stored. Bundle-build redaction stays in place on top of this as
 defence in depth.
 
-TUI fallback: if the `POST` to the Worker fails, the TUI writes the bundle JSON to the
-OS tmpdir instead and prints the issues URL for manual attach — the same shape web
-always uses (see "Web: local save" above).
+If the `POST` to the Worker fails, the TUI writes the bundle to the OS temporary
+directory and prints the issues URL. The resulting file uses the same schema
+as the web download.
 
 ## Web: shake-to-report and its iOS opt-in (B-181)
 
