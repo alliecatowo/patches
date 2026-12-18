@@ -37,7 +37,15 @@ import {
 import { E2EE_DEVICE_REVOKED_COPY, refreshOwnRoster } from './device-link.js';
 import type { EnrollmentTransport } from './enrollment.js';
 import { loadStoredEnrollment, saveStoredEnrollment } from './enrollment.js';
+import { encodeUnread, loadUnread, unreadRecordKey } from './conversation-unread.js';
+import {
+  encodeInboundMessages,
+  inboundRecordKey,
+  loadInboundMessages,
+  mergeInboundMessages,
+} from './inbound-messages.js';
 import { parseHistoryTransfer } from './history-transfer.js';
+import { inboxNoticeKey, prepareInboxNotice } from './inbox-notices.js';
 import type { LocalDeviceIdentity } from './local-identity.js';
 import { maintainPrekeys } from './prekey-maintenance.js';
 import type { RatchetSessionVault } from './vault.js';
@@ -128,6 +136,13 @@ interface PreparedSession {
   readonly key: string;
   /** Present while the peer has not answered in this session: every envelope carries it. */
   readonly setupPrefix?: Uint8Array | undefined;
+}
+
+interface MailboxPollOptions {
+  readonly conversationId?: string | undefined;
+  readonly onCommitted?: ((conversationId: string) => void) | undefined;
+  readonly stopped?: (() => boolean) | undefined;
+  readonly skip?: ((conversationId: string) => boolean) | undefined;
 }
 
 export class E2eeSessionRuntime {
@@ -455,17 +470,16 @@ export class E2eeSessionRuntime {
    * content-free, surfaced as a `quarantined` row, acknowledged, and drained past — bounded
    * at `MAX_QUARANTINED_PER_DRAIN` per pass.
    */
-  pollMailbox(filter?: { readonly conversationId?: string | undefined }): Promise<PollResult> {
+  pollMailbox(filter?: MailboxPollOptions): Promise<PollResult> {
     return this.exclusive(() => this.pollMailboxLocked(filter));
   }
 
-  private async pollMailboxLocked(filter?: {
-    readonly conversationId?: string | undefined;
-  }): Promise<PollResult> {
+  private async pollMailboxLocked(filter?: MailboxPollOptions): Promise<PollResult> {
     // Issue #277: keeps this device's own roster converging on the mailbox poll cadence
     // too, not only on send — the responder half of X3DH (`establishResponderSession`)
     // binds `identity.ownRoster` into the handshake it verifies exactly like the
     // initiator half does.
+    if (filter?.stopped?.()) return { rows: [] };
     await this.ensureFreshOwnRoster();
     try {
       await this.sessions.load();
@@ -479,7 +493,7 @@ export class E2eeSessionRuntime {
     let cursor = '';
     let error: string | undefined;
     let quarantinedThisDrain = 0;
-    for (;;) {
+    while (!filter?.stopped?.()) {
       let page: Awaited<ReturnType<E2eeMailboxTransport['listMailboxPage']>>;
       try {
         // #152: ask the node to filter server-side when this poll is scoped to one
@@ -492,14 +506,16 @@ export class E2eeSessionRuntime {
         break;
       }
       for (const envelope of page.envelopes) {
+        if (filter?.stopped?.()) break;
         if (conversationFilter !== undefined && envelope.conversationId !== conversationFilter) {
           // Not this thread's mail: leave it queued (unacknowledged) so its own
           // conversation drains it in order when opened.
           continue;
         }
+        if (filter?.skip?.(envelope.conversationId)) continue;
         try {
-          const row = await this.processEnvelope(envelope);
-          if (row !== undefined) rows.push(row);
+          const row = await this.processEnvelope(envelope, filter?.onCommitted);
+          rows.push(row);
           acknowledged.push(envelope.envelopeId);
         } catch (caught) {
           if (isReplayDuplicate(caught)) {
@@ -525,7 +541,9 @@ export class E2eeSessionRuntime {
             break;
           }
           const reason = quarantineReasonFor(caught);
+          const row = { kind: 'quarantined', id: envelope.envelopeId, reason } as const;
           try {
+            await this.persistNotice(envelope.conversationId, row);
             await this.quarantineStore.record({
               envelopeId: envelope.envelopeId,
               conversationId: envelope.conversationId,
@@ -539,14 +557,14 @@ export class E2eeSessionRuntime {
             break;
           }
           quarantinedThisDrain += 1;
-          rows.push({ kind: 'quarantined', id: envelope.envelopeId, reason });
+          rows.push(row);
           acknowledged.push(envelope.envelopeId);
         }
       }
       if (error !== undefined || page.nextCursor === '') break;
       cursor = page.nextCursor;
     }
-    if (acknowledged.length > 0) {
+    if (acknowledged.length > 0 && !filter?.stopped?.()) {
       try {
         await this.mailboxTransport.acknowledge(acknowledged);
       } catch {
@@ -575,7 +593,23 @@ export class E2eeSessionRuntime {
     }
   }
 
-  private async processEnvelope(envelope: E2eeMailboxEnvelopeLike): Promise<InboxRow | undefined> {
+  private async persistNotice(
+    conversationId: string,
+    row: Exclude<InboxRow, { kind: 'message' }>,
+  ): Promise<typeof row> {
+    return this.localReceiveStep(async () => {
+      const notice = await prepareInboxNotice(this.vault, conversationId, row);
+      if (notice !== undefined) {
+        await this.vault.putOpaqueRecord(inboxNoticeKey(conversationId), notice);
+      }
+      return row;
+    });
+  }
+
+  private async processEnvelope(
+    envelope: E2eeMailboxEnvelopeLike,
+    onCommitted?: (conversationId: string) => void,
+  ): Promise<InboxRow> {
     const sentByViewer = envelope.senderActorId === this.identity.actorId;
     const senderLabel = sentByViewer ? 'you' : `@${envelope.senderActorId}`;
     if (
@@ -583,7 +617,10 @@ export class E2eeSessionRuntime {
       envelope.frankingTag?.profile === undefined ||
       envelope.frankingTag.profile === ''
     ) {
-      return { kind: 'undisplayable', id: envelope.envelopeId };
+      return this.persistNotice(envelope.conversationId, {
+        kind: 'undisplayable',
+        id: envelope.envelopeId,
+      });
     }
     const epoch = epochToNumber(envelope.membershipEpoch);
     const context = {
@@ -598,7 +635,7 @@ export class E2eeSessionRuntime {
       envelope.senderActorId,
       envelope.senderDeviceId,
     );
-    let peer = await this.localReceiveStep(() => this.sessions.withLegacy(baseId));
+    const peer = await this.localReceiveStep(() => this.sessions.withLegacy(baseId));
 
     const open = (
       state: DoubleRatchetState,
@@ -715,51 +752,87 @@ export class E2eeSessionRuntime {
     }
     if (!initialSetup && !sawSession) {
       // No session yet and nothing to bootstrap from: never guess.
-      return { kind: 'undisplayable', id: envelope.envelopeId };
+      return this.persistNotice(envelope.conversationId, {
+        kind: 'undisplayable',
+        id: envelope.envelopeId,
+      });
     }
     if (opened === undefined || openedKey === undefined) {
       // ADR 0025 §4 — neutral placeholder, still acknowledged, never rendered, never silent.
       // No existing session was advanced, so a later delivery from any of them still opens.
-      return { kind: 'unverifiable', id: envelope.envelopeId, senderLabel };
+      return this.persistNotice(envelope.conversationId, {
+        kind: 'unverifiable',
+        id: envelope.envelopeId,
+        senderLabel,
+      });
     }
 
-    // Commit the receive-side advance BEFORE acknowledging (ADR 0020 §4).
-    const advanced = opened.state;
-    await this.localReceiveStep(() => this.vault.applyUpdate(openedKey, advanced));
+    const row = this.openedInboxRow(envelope, opened.output, sentByViewer, senderLabel);
+    let peerUpdate: PeerSessions | undefined;
+    let evictedKeys: readonly string[] = [];
     if (freshHandshake !== undefined) {
-      const fresh = freshHandshake;
-      peer = await this.localReceiveStep(async () => {
-        const wins = incomingWins({
-          primary: peer.entries.find((entry) => entry.key === peer.primaryKey),
-          self: { actorId: this.identity.actorId, deviceId: this.identity.deviceId },
-          peer: { actorId: envelope.senderActorId, deviceId: envelope.senderDeviceId },
-        });
-        const added = addEntry(
-          peer,
-          {
-            handshakeId: fresh.id,
-            role: 'responder',
-            confirmed: true,
-            setupPrefix: new Uint8Array(0),
-            key: fresh.key,
-          },
-          wins,
-        );
-        await this.sessions.put(added.peer, added.evictedKeys);
-        return added.peer;
+      const wins = incomingWins({
+        primary: peer.entries.find((entry) => entry.key === peer.primaryKey),
+        self: { actorId: this.identity.actorId, deviceId: this.identity.deviceId },
+        peer: { actorId: envelope.senderActorId, deviceId: envelope.senderDeviceId },
       });
+      const added = addEntry(
+        peer,
+        {
+          handshakeId: freshHandshake.id,
+          role: 'responder',
+          confirmed: true,
+          setupPrefix: new Uint8Array(0),
+          key: freshHandshake.key,
+        },
+        wins,
+      );
+      peerUpdate = added.peer;
+      evictedKeys = added.evictedKeys;
     } else {
-      // The peer answered in an initiator session: it holds the handshake, so the setup block
-      // stops riding on our envelopes.
       const answered = peer.entries.find((entry) => entry.key === openedKey);
       if (answered?.role === 'initiator' && !answered.confirmed) {
-        peer = await this.localReceiveStep(async () => {
-          const confirmed: PeerSessions = confirmEntry(peer, openedKey);
-          await this.sessions.put(confirmed);
-          return confirmed;
-        });
+        peerUpdate = confirmEntry(peer, openedKey);
       }
     }
+
+    const key = openedKey;
+    const advanced = opened.state;
+    const counted = await this.localReceiveStep(async () => {
+      const records = new Map<string, Uint8Array>();
+      const conversationId = envelope.conversationId;
+      if (row.kind !== 'message') {
+        const notice = await prepareInboxNotice(this.vault, conversationId, row);
+        if (notice !== undefined) records.set(inboxNoticeKey(conversationId), notice);
+      } else {
+        const existing = await loadInboundMessages(this.vault, conversationId);
+        if (!existing.some((record) => record.id === row.id)) {
+          records.set(
+            inboundRecordKey(conversationId),
+            encodeInboundMessages(
+              mergeInboundMessages(existing, [
+                {
+                  id: row.id,
+                  senderLabel: row.senderLabel,
+                  body: row.body,
+                  ...(row.sentByViewer ? { sentByViewer: true } : {}),
+                },
+              ]),
+            ),
+          );
+          if (!row.sentByViewer) {
+            const prior = (await loadUnread(this.vault, conversationId)) ?? 0;
+            records.set(
+              unreadRecordKey(conversationId),
+              encodeUnread(Math.min(prior + 1, 0xffffffff)),
+            );
+          }
+        }
+      }
+      await this.sessions.commitReceive(key, advanced, records, peerUpdate);
+      return records.has(unreadRecordKey(conversationId));
+    });
+    if (counted) onCommitted?.(envelope.conversationId);
 
     // ADR 0020 §5: the one-time private key answers exactly one handshake. Removed only now,
     // strictly after the session commit above — a crash before that commit leaves the prekey in
@@ -769,10 +842,22 @@ export class E2eeSessionRuntime {
     if (consumedOneTimePreKeyId !== undefined) {
       await this.consumeOneTimePreKey(consumedOneTimePreKeyId);
     }
+    for (const evictedKey of evictedKeys) {
+      await this.localReceiveStep(() => this.vault.deleteSession(evictedKey));
+    }
 
+    return row;
+  }
+
+  private openedInboxRow(
+    envelope: E2eeMailboxEnvelopeLike,
+    opened: OpenedDeviceEnvelope,
+    sentByViewer: boolean,
+    senderLabel: string,
+  ): InboxRow {
     let payload: ReturnType<typeof decodePayload>;
     try {
-      payload = decodePayload(opened.output.plaintext);
+      payload = decodePayload(opened.plaintext);
     } catch {
       return { kind: 'undisplayable', id: envelope.envelopeId };
     }

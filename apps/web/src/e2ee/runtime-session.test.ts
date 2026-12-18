@@ -36,14 +36,20 @@ import {
   KEY_BYTES,
 } from '@patches/crypto';
 import { E2EE_FRANKING_PROFILE_V1 } from '@patches/domain';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { loadUnread } from './conversation-unread.js';
+import { approveLinkOffer, beginDeviceLinkOffer, pollLinkedEnrollment } from './device-link.js';
+import { buildHistoryTransfer } from './history-transfer.js';
+import { loadInboxNotices } from './inbox-notices.js';
+import { loadInboundMessages } from './inbound-messages.js';
 import { ENROLLMENT_RECORD_KEY, enrollThisDevice, loadStoredEnrollment } from './enrollment.js';
 import type { LocalDeviceIdentity } from './local-identity.js';
 import { selfPrekeyBundle } from './local-identity.js';
 import { E2eeSessionRuntime } from './runtime-session.js';
 import {
   encodeChatPlaintext,
+  encodeHistoryPlaintext,
   sessionIdFor,
   E2EE_QUARANTINE_LIMIT_COPY,
   E2EE_RECEIVE_UNAVAILABLE_COPY,
@@ -281,7 +287,7 @@ function queueMailbox(
 function sealInitialEnvelope(params: {
   readonly sender: LocalDeviceIdentity;
   readonly recipient: LocalDeviceIdentity;
-  readonly body: string;
+  readonly body: string | Uint8Array;
   readonly envelopeId: string;
   readonly conversationId?: string;
   readonly nowMs?: number;
@@ -301,7 +307,8 @@ function sealInitialEnvelope(params: {
     peerRoster: params.recipient.ownRoster,
     nowMs,
   });
-  const plaintext = encodeChatPlaintext(params.body);
+  const plaintext =
+    typeof params.body === 'string' ? encodeChatPlaintext(params.body) : params.body;
   const openingKey = createFrankingOpeningKey();
   const context = {
     frankingProfile: E2EE_FRANKING_PROFILE_V1,
@@ -679,8 +686,12 @@ describe('E2eeSessionRuntime.pollMailbox', () => {
     });
     // A membership epoch above the accepted u32 range fails `epochToNumber`'s contract check
     // before any ratchet step runs — deterministic and envelope-caused.
-    const malformed: E2eeMailboxEnvelopeLike = { ...envelope, membershipEpoch: 0x1_0000_0000n };
-    const mailbox = queueMailbox([[malformed]], new Map([[peer.actorId, peer]]));
+    const malformed: E2eeMailboxEnvelopeLike = {
+      ...envelope,
+      envelopeId: 'env-malformed',
+      membershipEpoch: 0x1_0000_0000n,
+    };
+    const mailbox = queueMailbox([[malformed, envelope]], new Map([[peer.actorId, peer]]));
     const runtime = new E2eeSessionRuntime({
       vault,
       identity: self,
@@ -692,9 +703,12 @@ describe('E2eeSessionRuntime.pollMailbox', () => {
     const result = await runtime.pollMailbox();
 
     expect(result.error).toBeUndefined();
-    expect(result.rows).toEqual([{ kind: 'quarantined', id: 'env-1', reason: 'malformed' }]);
+    expect(result.rows).toMatchObject([
+      { kind: 'quarantined', id: 'env-malformed', reason: 'malformed' },
+      { kind: 'message', id: 'env-1', body: 'hi' },
+    ]);
     // Quarantined envelopes are still acknowledged so the mailbox keeps draining.
-    expect(mailbox.state.acked).toEqual(['env-1']);
+    expect(mailbox.state.acked).toEqual(['env-malformed', 'env-1']);
     vault.close();
   });
 
@@ -735,6 +749,294 @@ describe('E2eeSessionRuntime.pollMailbox', () => {
     expect(result.error).toBe(E2EE_RECEIVE_UNAVAILABLE_COPY);
     expect(acked).toEqual([]);
     vault.close();
+  });
+
+  it.each(['chat', 'history', 'quarantine'] as const)(
+    'does not publish or acknowledge %s before its durable write',
+    async (kind) => {
+      const self = buildIdentity('receiver', 'receiver-device');
+      const peer = buildIdentity('peer', 'peer-device');
+      const account = { origin: 'https://test.node', actorId: freshId('notice') };
+      const text = 'durable synthetic message';
+      const body =
+        kind === 'history'
+          ? encodeHistoryPlaintext(
+              buildHistoryTransfer({
+                conversationId: CONVERSATION_ID,
+                fromActorId: peer.actorId,
+                fromDeviceId: peer.deviceId,
+                entries: [
+                  {
+                    conversationId: CONVERSATION_ID,
+                    logicalMessageId: 'previous-message',
+                    senderActorId: peer.actorId,
+                    senderDeviceId: peer.deviceId,
+                    membershipEpoch: 1n,
+                    acceptedAtMs: NOW - 1,
+                    plaintext: new TextEncoder().encode(text),
+                  },
+                ],
+              }).recordBytes,
+            )
+          : text;
+      const valid = sealInitialEnvelope({
+        sender: peer,
+        recipient: self,
+        body,
+        envelopeId: 'env-1',
+      });
+      const envelope =
+        kind === 'quarantine' ? { ...valid, membershipEpoch: 0x1_0000_0000n } : valid;
+      // Deliver the same envelope on retry and after a simulated lost acknowledgement.
+      const mailbox = queueMailbox(
+        [[envelope], [envelope], [envelope]],
+        new Map([[peer.actorId, peer]]),
+      );
+      const onCommitted = vi.fn();
+      const open = async () => {
+        const vault = await createRatchetSessionVault({ account });
+        const runtime = new E2eeSessionRuntime({
+          vault,
+          identity: self,
+          sendTransport: deadSendTransport(),
+          mailboxTransport: mailbox.transport,
+          nowMs: () => NOW,
+        });
+        return { vault, poll: () => runtime.pollMailbox({ onCommitted }) };
+      };
+
+      const first = await open();
+      const put = Reflect.get<IDBObjectStore, 'put'>(IDBObjectStore.prototype, 'put');
+      const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (
+        this: IDBObjectStore,
+        value: unknown,
+        key?: IDBValidKey,
+      ) {
+        const request = put.call(this, value, key);
+        this.transaction.abort();
+        return request;
+      });
+      try {
+        expect(await first.poll()).toEqual({ rows: [], error: E2EE_RECEIVE_UNAVAILABLE_COPY });
+        expect(fault).toHaveBeenCalledOnce();
+        expect(mailbox.state.acked).toEqual([]);
+        expect(onCommitted).not.toHaveBeenCalled();
+      } finally {
+        fault.mockRestore();
+        first.vault.close();
+      }
+
+      const retry = await open();
+      try {
+        expect(await loadInboxNotices(retry.vault, CONVERSATION_ID)).toEqual([]);
+        expect(await loadInboundMessages(retry.vault, CONVERSATION_ID)).toEqual([]);
+        expect(await loadUnread(retry.vault, CONVERSATION_ID)).toBeUndefined();
+        expect((await loadSessionIndex(retry.vault)).size).toBe(0);
+        const result = await retry.poll();
+        expect(result.error).toBeUndefined();
+        expect(result.rows).toMatchObject([
+          {
+            kind: kind === 'chat' ? 'message' : kind === 'quarantine' ? 'quarantined' : kind,
+            id: envelope.envelopeId,
+          },
+        ]);
+        expect(mailbox.state.acked).toEqual([envelope.envelopeId]);
+      } finally {
+        retry.vault.close();
+      }
+
+      const replay = await open();
+      try {
+        expect((await replay.poll()).error).toBeUndefined();
+        expect(mailbox.state.acked).toEqual([envelope.envelopeId, envelope.envelopeId]);
+        const notices = await loadInboxNotices(replay.vault, CONVERSATION_ID);
+        const inbound = await loadInboundMessages(replay.vault, CONVERSATION_ID);
+        if (kind === 'chat') {
+          expect(notices).toEqual([]);
+          expect(inbound).toEqual([{ id: envelope.envelopeId, senderLabel: '@peer', body: text }]);
+          expect(await loadUnread(replay.vault, CONVERSATION_ID)).toBe(1);
+          expect(onCommitted).toHaveBeenCalledTimes(1);
+          expect(onCommitted).toHaveBeenCalledWith(CONVERSATION_ID);
+        } else {
+          expect(inbound).toEqual([]);
+          expect(await loadUnread(replay.vault, CONVERSATION_ID)).toBeUndefined();
+          expect(onCommitted).not.toHaveBeenCalled();
+          expect(notices).toEqual([
+            kind === 'history'
+              ? {
+                  kind,
+                  id: envelope.envelopeId,
+                  fromLabel: '@peer',
+                  entries: [{ senderLabel: '@peer', body: text }],
+                }
+              : { kind: 'quarantined', id: envelope.envelopeId, reason: 'malformed' },
+          ]);
+        }
+      } finally {
+        replay.vault.close();
+      }
+    },
+  );
+
+  it('persists own-device chat echoes atomically before ack without incrementing unread, and handles abort/retry/replay', async () => {
+    const nowMs = Date.UTC(2026, 0, 4);
+    const now = () => nowMs;
+    const node = createFakeE2eeNode();
+    const actor = freshId('own-echo-actor');
+    const peerActor = freshId('own-echo-peer');
+
+    const transportA1 = fakeTransport({ actorId: actor, node });
+    const vaultA1 = await openVault();
+    await enrollThisDevice({ actorId: actor, transport: transportA1, vault: vaultA1, nowMs: now });
+    const storedA1Initial = await loadStoredEnrollment(vaultA1, nowMs);
+    if (storedA1Initial === undefined) throw new Error('test setup: A1 must be enrolled');
+    registerMessagingDevice(node, storedA1Initial.identity);
+
+    const transportB1 = fakeTransport({ actorId: peerActor, node });
+    const vaultB1 = await openVault();
+    await enrollThisDevice({
+      actorId: peerActor,
+      transport: transportB1,
+      vault: vaultB1,
+      nowMs: now,
+    });
+    const storedB1 = await loadStoredEnrollment(vaultB1, nowMs);
+    if (storedB1 === undefined) throw new Error('test setup: B1 must be enrolled');
+    registerMessagingDevice(node, storedB1.identity);
+
+    const accountA2 = { origin: 'https://test.node', actorId: freshId('own-echo-a2') };
+    const transportA2 = fakeTransport({ actorId: actor, node });
+    const vaultA2Setup = await createRatchetSessionVault({ account: accountA2 });
+    const begin = await beginDeviceLinkOffer({
+      actorId: actor,
+      transport: transportA2,
+      vault: vaultA2Setup,
+      nowMs: now,
+    });
+    await approveLinkOffer({
+      actorId: actor,
+      linkId: begin.linkId,
+      transport: transportA1,
+      vault: vaultA1,
+      nowMs: now,
+    });
+    expect(
+      await pollLinkedEnrollment({
+        actorId: actor,
+        transport: transportA2,
+        vault: vaultA2Setup,
+        nowMs: now,
+      }),
+    ).toBe('enrolled');
+    const storedA2 = await loadStoredEnrollment(vaultA2Setup, nowMs);
+    if (storedA2 === undefined) throw new Error('test setup: A2 must be enrolled');
+    registerMessagingDevice(node, storedA2.identity);
+    vaultA2Setup.close();
+
+    const storedA1 = await loadStoredEnrollment(vaultA1, nowMs);
+    if (storedA1 === undefined) throw new Error('test setup: A1 must remain enrolled');
+
+    const runtimeA1 = new E2eeSessionRuntime({
+      vault: vaultA1,
+      identity: storedA1.identity,
+      sendTransport: fakeMessagingSendTransport({
+        node,
+        actorId: actor,
+        deviceId: storedA1.identity.deviceId,
+        participantActorIds: [actor, peerActor],
+        nowMs: now,
+      }),
+      mailboxTransport: deadMailboxTransport(),
+      nowMs: now,
+    });
+
+    const text = 'durable own-device echo';
+    await runtimeA1.send(CONVERSATION_ID, text, 'req-own-echo-durable');
+    const queued = node.mailboxesByDevice.get(storedA2.identity.deviceId) ?? [];
+    expect(queued).toHaveLength(1);
+    const envelope = queued[0];
+    if (envelope === undefined) throw new Error('test setup: expected own-device envelope');
+
+    // Deliver the same real own-device envelope across: aborted commit, retry, and lost-ACK replay.
+    const mailbox = queueMailbox(
+      [[envelope], [envelope], [envelope]],
+      new Map([[actor, storedA2.identity]]),
+    );
+    const onCommitted = vi.fn();
+    const openA2 = async () => {
+      const vault = await createRatchetSessionVault({ account: accountA2 });
+      const runtime = new E2eeSessionRuntime({
+        vault,
+        identity: storedA2.identity,
+        sendTransport: deadSendTransport(),
+        mailboxTransport: mailbox.transport,
+        nowMs: now,
+      });
+      return { vault, poll: () => runtime.pollMailbox({ onCommitted }) };
+    };
+
+    const first = await openA2();
+    const put = Reflect.get<IDBObjectStore, 'put'>(IDBObjectStore.prototype, 'put');
+    const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key?: IDBValidKey,
+    ) {
+      const request = put.call(this, value, key);
+      this.transaction.abort();
+      return request;
+    });
+    try {
+      expect(await first.poll()).toEqual({ rows: [], error: E2EE_RECEIVE_UNAVAILABLE_COPY });
+      expect(fault).toHaveBeenCalledOnce();
+      expect(mailbox.state.acked).toEqual([]);
+      expect(onCommitted).not.toHaveBeenCalled();
+    } finally {
+      fault.mockRestore();
+      first.vault.close();
+    }
+
+    const retry = await openA2();
+    try {
+      expect(await loadInboxNotices(retry.vault, CONVERSATION_ID)).toEqual([]);
+      expect(await loadInboundMessages(retry.vault, CONVERSATION_ID)).toEqual([]);
+      expect(await loadUnread(retry.vault, CONVERSATION_ID)).toBeUndefined();
+      expect((await loadSessionIndex(retry.vault)).size).toBe(0);
+      const result = await retry.poll();
+      expect(result.error).toBeUndefined();
+      expect(result.rows).toEqual([
+        {
+          kind: 'message',
+          id: envelope.envelopeId,
+          senderLabel: 'you',
+          body: text,
+          sentByViewer: true,
+        },
+      ]);
+      expect(mailbox.state.acked).toEqual([envelope.envelopeId]);
+      expect(await loadUnread(retry.vault, CONVERSATION_ID)).toBeUndefined();
+      expect(onCommitted).not.toHaveBeenCalled();
+    } finally {
+      retry.vault.close();
+    }
+
+    const replay = await openA2();
+    try {
+      const replayResult = await replay.poll();
+      expect(replayResult.error).toBeUndefined();
+      expect(replayResult.rows).toEqual([]);
+      expect(mailbox.state.acked).toEqual([envelope.envelopeId, envelope.envelopeId]);
+      expect(await loadInboxNotices(replay.vault, CONVERSATION_ID)).toEqual([]);
+      expect(await loadInboundMessages(replay.vault, CONVERSATION_ID)).toEqual([
+        { id: envelope.envelopeId, senderLabel: 'you', body: text, sentByViewer: true },
+      ]);
+      expect(await loadUnread(replay.vault, CONVERSATION_ID)).toBeUndefined();
+      expect(onCommitted).not.toHaveBeenCalled();
+    } finally {
+      replay.vault.close();
+      vaultA1.close();
+      vaultB1.close();
+    }
   });
 
   it('bounds one drain to MAX_QUARANTINED_PER_DRAIN quarantined envelopes, leaving the rest queued', async () => {
@@ -787,9 +1089,9 @@ function withPersistenceOrderSpy(vault: RatchetSessionVault): {
     getSession: (sessionId) => vault.getSession(sessionId),
     stageSend: (sessionId, next) => vault.stageSend(sessionId, next),
     confirmSend: (sessionId, successor) => vault.confirmSend(sessionId, successor),
-    applyUpdate: (sessionId, next) => {
+    applyUpdate: (sessionId, next, associated) => {
       order.push(`applyUpdate:${sessionId}`);
-      return vault.applyUpdate(sessionId, next);
+      return vault.applyUpdate(sessionId, next, associated);
     },
     deleteSession: (sessionId) => vault.deleteSession(sessionId),
     getOpaqueRecord: (key) => vault.getOpaqueRecord(key),

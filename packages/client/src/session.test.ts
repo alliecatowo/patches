@@ -8,17 +8,18 @@ import {
   SessionManager,
   decodeJwtExpiry,
   type SessionRefreshedDetail,
+  type StoredSession,
 } from './session.js';
 
 function transportWithRefresh(
-  refreshSession: (refreshToken: string) => { accessToken: string; refreshToken: string },
+  refreshSession: (refreshToken: string) => StoredSession | Promise<StoredSession>,
 ) {
   let calls = 0;
   const transport = createRouterTransport((router) => {
     router.service(AuthService, {
-      refreshSession(request) {
+      async refreshSession(request) {
         calls += 1;
-        const session = refreshSession(request.refreshToken);
+        const session = await refreshSession(request.refreshToken);
         return { session };
       },
     });
@@ -164,6 +165,227 @@ describe('SessionManager', () => {
   });
 });
 
+describe('SessionManager refresh across session changes', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const first = { accessToken: 'expired-first-access', refreshToken: 'first-refresh' };
+  const second = { accessToken: 'expired-second-access', refreshToken: 'second-refresh' };
+  const firstRotation = {
+    accessToken: 'rotated-first-access',
+    refreshToken: 'rotated-first-refresh',
+  };
+  const secondRotation = {
+    accessToken: 'rotated-second-access',
+    refreshToken: 'rotated-second-refresh',
+  };
+
+  function delayedRefresh() {
+    let finish: (result: StoredSession | ConnectError) => void = () => undefined;
+    const response = new Promise<StoredSession>((resolve, reject) => {
+      finish = (result) => {
+        if (result instanceof ConnectError) reject(result);
+        else resolve(result);
+      };
+    });
+    return { response, finish };
+  }
+
+  function expiredCall() {
+    return vi.fn((token: string) =>
+      token.startsWith('expired-')
+        ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+        : Promise.resolve(token),
+    );
+  }
+
+  it.each([
+    { transition: 'switch', rejected: false },
+    { transition: 'switch', rejected: true },
+    { transition: 'logout', rejected: false },
+    { transition: 'logout', rejected: true },
+  ])(
+    'ignores a delayed refresh after $transition (definitive rejection: $rejected)',
+    async ({ transition, rejected }) => {
+      const events = collectRefreshedEvents(stubWindow());
+      const store = new InMemoryCredentialStore();
+      const pending = delayedRefresh();
+      const { transport, callCount } = transportWithRefresh(() => pending.response);
+      const session = new SessionManager({ transport, credentialStore: store });
+      await session.setSession(first);
+      const call = expiredCall();
+      const canceled = expect(session.withSession(call)).rejects.toMatchObject({
+        code: Code.Canceled,
+      });
+      await vi.waitFor(() => expect(callCount()).toBe(1));
+      const expected = transition === 'switch' ? second : undefined;
+      if (expected === undefined) await session.clear();
+      else await session.setSession(expected);
+
+      pending.finish(rejected ? new ConnectError('dead', Code.PermissionDenied) : firstRotation);
+
+      await canceled;
+      await expect(store.load()).resolves.toEqual(expected);
+      await expect(session.getAccessToken()).resolves.toBe(expected?.accessToken);
+      expect(session.getSnapshot().signedIn).toBe(expected !== undefined);
+      expect(call.mock.calls).toEqual([[first.accessToken]]);
+      expect(events).toHaveLength(0);
+    },
+  );
+
+  it.each(['switch', 'logout'])(
+    'keeps durable credentials authoritative after %s during an already-started refresh write',
+    async (transition) => {
+      const events = collectRefreshedEvents(stubWindow());
+      const store = new InMemoryCredentialStore();
+      const { transport, callCount } = transportWithRefresh(() => firstRotation);
+      const session = new SessionManager({ transport, credentialStore: store });
+      await session.setSession(first);
+
+      const gate = delayedRefresh();
+      const save = store.save.bind(store);
+      const saveSpy = vi.spyOn(store, 'save').mockImplementationOnce(async (tokens) => {
+        await gate.response;
+        await save(tokens);
+      });
+      const call = expiredCall();
+      const canceled = expect(session.withSession(call)).rejects.toMatchObject({
+        code: Code.Canceled,
+      });
+      await vi.waitFor(() => expect(saveSpy).toHaveBeenCalledWith(firstRotation));
+      await expect(store.load()).resolves.toEqual(first);
+
+      const expected = transition === 'switch' ? second : undefined;
+      const replacement = expected === undefined ? session.clear() : session.setSession(expected);
+      gate.finish(firstRotation);
+      await replacement;
+      await canceled;
+
+      await expect(store.load()).resolves.toEqual(expected);
+      await expect(session.getAccessToken()).resolves.toBe(expected?.accessToken);
+      expect(session.getSnapshot().signedIn).toBe(expected !== undefined);
+      expect(call.mock.calls).toEqual([[first.accessToken]]);
+      expect(callCount()).toBe(1);
+      expect(events).toHaveLength(0);
+    },
+  );
+
+  it('coalesces each generation without letting the old flight clear the new flight', async () => {
+    const events = collectRefreshedEvents(stubWindow());
+    const store = new InMemoryCredentialStore();
+    const oldFlight = delayedRefresh();
+    const newFlight = delayedRefresh();
+    const { transport, callCount } = transportWithRefresh((token) =>
+      token === first.refreshToken ? oldFlight.response : newFlight.response,
+    );
+    const session = new SessionManager({ transport, credentialStore: store });
+    await session.setSession(first);
+    const oldCall = expiredCall();
+    const canceled = expect(session.withSession(oldCall)).rejects.toMatchObject({
+      code: Code.Canceled,
+    });
+    await vi.waitFor(() => expect(callCount()).toBe(1));
+
+    await session.setSession(second);
+    const newCall = expiredCall();
+    const firstRetry = session.withSession(newCall);
+    await vi.waitFor(() => expect(callCount()).toBe(2));
+    oldFlight.finish(firstRotation);
+    await canceled;
+    const secondRetry = session.withSession(newCall);
+    await vi.waitFor(() => expect(newCall).toHaveBeenCalledTimes(2));
+    newFlight.finish(secondRotation);
+
+    await expect(Promise.all([firstRetry, secondRetry])).resolves.toEqual([
+      secondRotation.accessToken,
+      secondRotation.accessToken,
+    ]);
+    await expect(store.load()).resolves.toEqual(secondRotation);
+    expect(callCount()).toBe(2);
+    expect(oldCall).toHaveBeenCalledTimes(1);
+    expect(events).toHaveLength(1);
+  });
+
+  it.each(['delivered', 'delayed'])(
+    'retries coalesced callers with a same-family rotation while its storage event is %s',
+    async (delivery) => {
+      const key = 'patches.web.credentials.test-node.v1';
+      const target = stubWindow();
+      const events = collectRefreshedEvents(target);
+      const store = new InMemoryCredentialStore();
+      const pending = delayedRefresh();
+      const { transport, callCount } = transportWithRefresh(() => pending.response);
+      const session = new SessionManager({ transport, credentialStore: store, storageKey: key });
+      const family = { actor_id: 'actor-1', session_id: 'family-1' };
+      const initial = {
+        accessToken: makeJwt({ ...family, exp: 1_000 }),
+        refreshToken: 'initial-refresh',
+      };
+      const successor = {
+        accessToken: makeJwt({ ...family, exp: 2_000 }),
+        refreshToken: 'successor-refresh',
+      };
+      await session.setSession(initial);
+      const call = vi.fn((token: string) =>
+        token === initial.accessToken
+          ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+          : Promise.resolve(token),
+      );
+      const requests = Promise.all([session.withSession(call), session.withSession(call)]);
+      await vi.waitFor(() => {
+        expect(call).toHaveBeenCalledTimes(2);
+        expect(callCount()).toBe(1);
+      });
+
+      await store.save(successor);
+      if (delivery === 'delivered') {
+        target.dispatchEvent(new FakeStorageEvent(key));
+        await vi.waitFor(() => expect(events).toHaveLength(1));
+      }
+      pending.finish(new ConnectError('refresh unavailable', Code.Unavailable));
+      await expect(requests).resolves.toEqual([successor.accessToken, successor.accessToken]);
+      if (delivery === 'delayed') {
+        target.dispatchEvent(new FakeStorageEvent(key));
+        await tick();
+      }
+
+      await expect(store.load()).resolves.toEqual(successor);
+      await expect(session.getAccessToken()).resolves.toBe(successor.accessToken);
+      expect(call.mock.calls).toEqual([
+        [initial.accessToken],
+        [initial.accessToken],
+        [successor.accessToken],
+        [successor.accessToken],
+      ]);
+      expect(callCount()).toBe(1);
+      expect(events.map((event) => event.detail)).toEqual([{ expiresAt: 2_000_000 }]);
+      session.dispose();
+    },
+  );
+
+  it('adopts a persisted replacement without retrying the old call before storage delivery', async () => {
+    const store = new InMemoryCredentialStore();
+    const pending = delayedRefresh();
+    const { transport, callCount } = transportWithRefresh(() => pending.response);
+    const session = new SessionManager({ transport, credentialStore: store });
+    await session.setSession(first);
+    const call = expiredCall();
+    const canceled = expect(session.withSession(call)).rejects.toMatchObject({
+      code: Code.Canceled,
+    });
+    await vi.waitFor(() => expect(callCount()).toBe(1));
+
+    await store.save(second);
+    pending.finish(firstRotation);
+    await canceled;
+
+    await expect(store.load()).resolves.toEqual(second);
+    await expect(session.getAccessToken()).resolves.toBe(second.accessToken);
+    expect(call.mock.calls).toEqual([[first.accessToken]]);
+  });
+});
+
 describe('decodeJwtExpiry', () => {
   it('returns exp as ms since epoch', () => {
     expect(decodeJwtExpiry(makeJwt({ exp: 1_700_000_000 }))).toBe(1_700_000_000_000);
@@ -302,13 +524,14 @@ describe('SessionManager session-refreshed event (B-169)', () => {
       refreshToken: 'should-not-be-called',
     }));
     const store = new InMemoryCredentialStore();
-    const oldToken = makeJwt({ exp: 1_000 });
+    const family = { actor_id: 'actor-1', session_id: 'family-1' };
+    const oldToken = makeJwt({ ...family, exp: 1_000 });
     await store.save({ accessToken: oldToken, refreshToken: 'r1' });
     const session = new SessionManager({ transport, credentialStore: store });
     await expect(session.getAccessToken()).resolves.toBe(oldToken);
 
     // The "other tab" rotates and persists first.
-    const adopted = { accessToken: makeJwt({ exp: 3_000 }), refreshToken: 'r2' };
+    const adopted = { accessToken: makeJwt({ ...family, exp: 3_000 }), refreshToken: 'r2' };
     await store.save(adopted);
 
     const result = await session.withSession((token) =>

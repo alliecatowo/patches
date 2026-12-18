@@ -1,5 +1,5 @@
 import type { JSX } from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { api } from '../api/client.js';
@@ -45,7 +45,11 @@ const POLL_INTERVAL_MS = 8_000;
  */
 export function MessageThreadRoute(): JSX.Element {
   const { id } = useParams<{ id: string }>();
-  const conversationId = id ?? '';
+  const session = useSession();
+  return <MessageThread key={JSON.stringify([session?.actor.id, id])} conversationId={id ?? ''} />;
+}
+
+function MessageThread({ conversationId }: { readonly conversationId: string }): JSX.Element {
   const session = useSession();
   const e2eeStatus = useE2ee(session);
   const navigate = useNavigate();
@@ -74,6 +78,9 @@ export function MessageThreadRoute(): JSX.Element {
   const peerSecurityStatus = usePeerSecurityWatch(conversationId, peerActorId);
 
   const [rows, setRows] = useState<readonly InboxRow[]>([]);
+  const [receipt, setReceipt] = useState<{
+    readonly confirm: (isCurrent: () => boolean) => Promise<void>;
+  }>();
   const [notice, setNotice] = useState<string | null>(null);
   const [sendFailed, setSendFailed] = useState(false);
   const [lastDraft, setLastDraft] = useState('');
@@ -86,27 +93,31 @@ export function MessageThreadRoute(): JSX.Element {
     enrolled,
   );
 
-  // #383: opening a thread marks it read on this device AND on the node (server-managed
-  // `unreadCount`). The local clear is durable in the vault, so a locally-read thread stays
-  // read across a reload even if the server's count lags. Fires once per open; a failed
-  // server call must never resurface unread.
+  // Keep server-side mark-read on thread open. The device confirms its own count
+  // after the corresponding rows have committed to the UI.
   useEffect(() => {
     if (!enrolled || conversationId === '' || otherMembers.length === 0) return;
-    // Best-effort local clear: without an open device vault (not really enrolled) there is
-    // nothing to clear, and a failed write must never surface as an error here.
-    void webE2ee()
-      .clearLocalUnread(conversationId)
-      .catch(() => {
-        // no vault to clear — moot
-      });
     void api.messages.markConversationRead({ conversationId, throughMessageId: '' }).catch(() => {
       // Best-effort sync with the node — the durable local clear is already authoritative
       // for this device, so a failed RPC does not resurrect unread.
     });
   }, [enrolled, conversationId, otherMembers.length]);
 
+  useLayoutEffect(() => {
+    if (!enrolled || !disclosedByConversation || receipt === undefined) return;
+    let current = true;
+    void receipt
+      .confirm(() => current)
+      .catch(() => {
+        // Retain the durable count if the vault could not confirm this render.
+      });
+    return () => {
+      current = false;
+    };
+  }, [enrolled, disclosedByConversation, receipt]);
+
   useEffect(() => {
-    if (!enrolled || conversationId === '') return;
+    if (!enrolled || conversationId === '' || actorId === undefined) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // P19-027 / issue #384: bounded backoff on consecutive transient poll failures so a
@@ -118,9 +129,7 @@ export function MessageThreadRoute(): JSX.Element {
     const poll = async (): Promise<void> => {
       if (cancelled) return;
       try {
-        // reading:true — this is the open thread; what drains here is being read live and
-        // must not count toward the durable unread (#383).
-        const fresh = await webE2ee().poll(conversationId, { reading: true });
+        const result = await webE2ee().poll(conversationId, actorId, () => cancelled);
         if (cancelled) return;
         // Dedupe against the rows this updater is actually given, never against a ref.
         // A `setState` updater must be pure: React may call it more than once for a single
@@ -131,16 +140,16 @@ export function MessageThreadRoute(): JSX.Element {
         setRows((previous) => {
           const seen = new Set(previous.map((row) => row.id));
           const merged = [...previous];
-          for (const row of fresh) {
+          for (const row of result.rows) {
             if (seen.has(row.id)) continue;
             seen.add(row.id);
             merged.push(row);
           }
           return merged;
         });
-        setNotice(null);
-        // A successful poll collapses the backoff straight back to the base interval.
-        consecutiveFailures = 0;
+        setReceipt({ confirm: result.confirmRead });
+        setNotice(result.failed ? WEB_E2EE_COPY.pollFailed : null);
+        consecutiveFailures = result.failed ? consecutiveFailures + 1 : 0;
       } catch {
         if (!cancelled) setNotice(WEB_E2EE_COPY.pollFailed);
         // Each transient failure widens the gap up to the capped ceiling (P19-027 / #384).
@@ -155,7 +164,7 @@ export function MessageThreadRoute(): JSX.Element {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [enrolled, conversationId]);
+  }, [enrolled, conversationId, actorId]);
 
   async function handleSend(body: string): Promise<void> {
     // A-072: refuse (not warn) on peer identity/roster change since this thread opened, mirroring

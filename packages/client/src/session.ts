@@ -105,20 +105,38 @@ const SIGNED_OUT_SNAPSHOT: SessionSnapshot = Object.freeze({
  * has no known expiry. No dependency: base64url → `atob` → UTF-8 decode.
  */
 export function decodeJwtExpiry(token: string): number | undefined {
+  const exp = accessTokenClaims(token)?.['exp'];
+  return typeof exp === 'number' && Number.isFinite(exp) ? exp * 1000 : undefined;
+}
+
+function accessTokenClaims(token: string): Record<string, unknown> | undefined {
   const segments = token.split('.');
-  if (segments.length !== 3) return undefined;
   const payloadSegment = segments[1];
-  if (payloadSegment === undefined) return undefined;
+  if (segments.length !== 3 || payloadSegment === undefined) return undefined;
   try {
     const payload: unknown = JSON.parse(decodeBase64UrlUtf8(payloadSegment));
-    if (typeof payload !== 'object' || payload === null) return undefined;
-    const exp = (payload as Record<string, unknown>)['exp'];
-    if (typeof exp !== 'number' || !Number.isFinite(exp)) return undefined;
-    return exp * 1000;
+    return typeof payload === 'object' && payload !== null
+      ? (payload as Record<string, unknown>)
+      : undefined;
   } catch {
-    // Bad base64/JSON — treat as "no known expiry" rather than throwing.
     return undefined;
   }
+}
+
+// Used only to correlate tokens already in our credential store; never for authorization.
+function sameSessionFamily(previous: StoredSession, next: StoredSession): boolean {
+  const before = accessTokenClaims(previous.accessToken);
+  const after = accessTokenClaims(next.accessToken);
+  const sessionId = before?.['session_id'];
+  const actorId = before?.['actor_id'];
+  return (
+    typeof sessionId === 'string' &&
+    sessionId !== '' &&
+    typeof actorId === 'string' &&
+    actorId !== '' &&
+    sessionId === after?.['session_id'] &&
+    actorId === after?.['actor_id']
+  );
 }
 
 /** Decodes a base64url-encoded UTF-8 JSON string. Throws on invalid input; callers catch. */
@@ -157,7 +175,11 @@ export class SessionManager {
   private readonly storageKey: string | undefined;
   private current: StoredSession | undefined;
   private loaded = false;
-  private refreshing: Promise<StoredSession> | undefined;
+  private generation = 0;
+  private storageRead = 0;
+  private persistence = Promise.resolve();
+  private refreshing:
+    { generation: number; initial: StoredSession; result: Promise<StoredSession> } | undefined;
   private readonly listeners = new Set<SessionListener>();
   private snapshot: SessionSnapshot = SIGNED_OUT_SNAPSHOT;
 
@@ -235,50 +257,60 @@ export class SessionManager {
 
   /** Replaces the held session (e.g. right after `Login`) and persists it. */
   async setSession(session: StoredSession): Promise<void> {
+    const generation = ++this.generation;
     this.current = session;
     this.loaded = true;
-    await this.store.save(session);
-    this.commit();
+    await this.persist(() => this.store.save(session));
+    if (generation === this.generation) this.commit();
   }
 
   /** Drops the session (e.g. `Logout`). Does not call the server — callers issue the
    * `Logout` RPC themselves before or after clearing local state. */
   async clear(): Promise<void> {
+    const generation = ++this.generation;
     this.current = undefined;
     this.loaded = true;
-    await this.store.clear();
-    this.commit();
+    await this.persist(() => this.store.clear());
+    if (generation === this.generation) this.commit();
+  }
+
+  private persist(write: () => Promise<void>): Promise<void> {
+    const done = this.persistence.then(write);
+    this.persistence = done.catch(() => undefined);
+    return done;
   }
 
   /**
    * Runs `fn` with the current access token. If `fn` rejects with a Connect
    * `Code.Unauthenticated` error, refreshes once (single-flight — concurrent callers
    * share one in-flight refresh, ADR 0016 §9) and retries `fn` exactly once with the new
-   * token. A second `Unauthenticated` is not retried again — it propagates, meaning the
-   * refresh token itself is no longer valid and the caller must sign in again.
+   * token. A second `Unauthenticated` propagates. A retry superseded by a session change
+   * rejects as canceled.
    */
   async withSession<T>(fn: (accessToken: string) => Promise<T>): Promise<T> {
-    const token = await this.getAccessToken();
-    if (token === undefined) {
+    await this.ensureLoaded();
+    const initial = this.current;
+    if (initial === undefined) {
       throw new ConnectError('Not signed in.', Code.Unauthenticated);
     }
+    const generation = this.generation;
     try {
-      return await fn(token);
+      return await fn(initial.accessToken);
     } catch (error) {
       if (!isUnauthenticated(error)) throw error;
-      let refreshed: StoredSession;
-      try {
-        refreshed = await this.refresh();
-      } catch (refreshError) {
-        // Only a definitive auth rejection means the refresh token is dead (rotated-then-
-        // reused, expired, or family revoked). Holding onto it would loop 401→refresh→fail
-        // against the node's reuse-detection, so drop the pair and let the caller route to
-        // sign-in. A transient failure (timeout, 502/503 during a Fly cold start, offline)
-        // says nothing about the token: keep it and rethrow so the next attempt can succeed.
-        if (isDefinitiveAuthFailure(refreshError)) await this.clear();
-        throw refreshError;
-      }
+      this.assertGeneration(generation);
+      // A slower request with the old token may fail after its peers already rotated it.
+      const refreshed =
+        this.current === initial ? await this.refresh(generation, initial) : this.current;
+      this.assertGeneration(generation);
+      if (refreshed === undefined) throw error;
       return fn(refreshed.accessToken);
+    }
+  }
+
+  private assertGeneration(generation: number): void {
+    if (generation !== this.generation) {
+      throw new ConnectError('The active session changed.', Code.Canceled);
     }
   }
 
@@ -306,9 +338,30 @@ export class SessionManager {
   };
 
   private async reloadFromCredentialStore(): Promise<void> {
-    this.current = await this.store.load();
+    const generation = this.generation;
+    const read = ++this.storageRead;
+    await this.persistence;
+    const stored = await this.store.load();
+    if (generation !== this.generation || read !== this.storageRead) return;
+    this.adoptStoredSession(stored);
+  }
+
+  private adoptStoredSession(stored: StoredSession | undefined): void {
+    const previous = this.current;
+    if (
+      this.loaded &&
+      previous?.accessToken === stored?.accessToken &&
+      previous?.refreshToken === stored?.refreshToken
+    ) {
+      return;
+    }
+    const rotated =
+      previous !== undefined && stored !== undefined && sameSessionFamily(previous, stored);
+    if (!rotated) this.generation += 1;
+    this.current = stored;
     this.loaded = true;
     this.commit();
+    if (rotated) emitSessionRefreshed(stored.accessToken);
   }
 
   /** Recomputes the snapshot from the held session and wakes every subscriber. */
@@ -321,50 +374,83 @@ export class SessionManager {
     for (const listener of this.listeners) listener();
   }
 
-  private async refresh(): Promise<StoredSession> {
-    if (this.refreshing === undefined) {
-      this.refreshing = this.doRefresh().finally(() => {
-        this.refreshing = undefined;
-      });
+  private refresh(generation: number, initial: StoredSession): Promise<StoredSession> {
+    if (this.refreshing?.generation === generation && this.refreshing.initial === initial) {
+      return this.refreshing.result;
     }
-    return this.refreshing;
+    const result = this.doRefresh(generation, initial).finally(() => {
+      if (this.refreshing?.result === result) this.refreshing = undefined;
+    });
+    this.refreshing = { generation, initial, result };
+    return result;
   }
 
-  private async doRefresh(): Promise<StoredSession> {
-    await this.ensureLoaded();
-    const refreshToken = this.current?.refreshToken;
-    if (refreshToken === undefined) {
-      throw new ConnectError('No session to refresh.', Code.Unauthenticated);
-    }
-    // Cross-tab guard: another tab may have ALREADY rotated this exact token and
-    // persisted the successor. Re-loading first turns the two-tab race from "loser's
-    // duplicate refresh flags reuse and revokes the whole family" into "loser adopts
-    // the winner's pair". Only hit the network when the stored token is still ours.
+  /** Recheck persistence both before sending and before applying a response. A delayed
+   * storage event is not required to notice a different persisted session. */
+  private async checkRefreshSession(
+    generation: number,
+    initial: StoredSession,
+  ): Promise<StoredSession> {
+    await this.persistence;
+    this.assertGeneration(generation);
     const stored = await this.store.load();
-    if (stored !== undefined && stored.refreshToken !== refreshToken) {
-      this.current = stored;
-      this.commit();
-      // From this tab's point of view the tokens were just refreshed (by the other
-      // tab) — announce it exactly like a local refresh so UI reacts identically.
-      emitSessionRefreshed(stored.accessToken);
-      return stored;
+    this.assertGeneration(generation);
+    if (
+      stored?.refreshToken !== initial.refreshToken ||
+      stored.accessToken !== initial.accessToken
+    ) {
+      this.adoptStoredSession(stored);
+      this.assertGeneration(generation);
     }
-    const response = await this.authClient.refreshSession({ refreshToken });
-    if (response.session === undefined) {
+    return this.current ?? initial;
+  }
+
+  private async doRefresh(generation: number, initial: StoredSession): Promise<StoredSession> {
+    const beforeRequest = await this.checkRefreshSession(generation, initial);
+    this.assertGeneration(generation);
+    if (beforeRequest !== initial) return beforeRequest;
+
+    const response = await this.authClient
+      .refreshSession({ refreshToken: initial.refreshToken })
+      .catch(async (error: unknown) => {
+        const current = await this.checkRefreshSession(generation, initial);
+        this.assertGeneration(generation);
+        if (current !== initial) return undefined;
+        // Clear once per flight and only when this session's refresh was rejected.
+        if (isDefinitiveAuthFailure(error)) {
+          await this.clear();
+          this.assertGeneration(generation + 1);
+        }
+        throw error;
+      });
+    const current = await this.checkRefreshSession(generation, initial);
+    this.assertGeneration(generation);
+    if (current !== initial) return current;
+    if (response?.session === undefined) {
       throw new ConnectError('Refresh returned no session.', Code.Unknown);
     }
-    // Rotation (ADR 0016 §5): the new refresh token is stored *before* this resolves,
-    // so a crash between the RPC and a caller reading the result can't strand the
-    // caller on an already-rotated, now-invalid refresh token.
     const next: StoredSession = {
       accessToken: response.session.accessToken,
       refreshToken: response.session.refreshToken,
     };
-    await this.setSession(next);
-    // Fired at commit time (not on `withSession`'s return) on purpose: the tokens are
-    // already rotated and persisted here, so UI reacting now is correct even if the
-    // retried call goes on to fail for an unrelated reason. Single-flight means one
-    // event per actual rotation, no matter how many callers shared the refresh.
+
+    // Within this manager, a replacement save or logout clear must land after any
+    // already-started refresh write, even if credential persistence itself is async.
+    await this.persist(() => {
+      this.assertGeneration(generation);
+      return this.store.save(next);
+    });
+    this.assertGeneration(generation);
+    if (
+      this.current?.accessToken === next.accessToken &&
+      this.current.refreshToken === next.refreshToken
+    ) {
+      return this.current;
+    }
+    this.storageRead += 1;
+    this.current = next;
+    this.commit();
+    this.assertGeneration(generation);
     emitSessionRefreshed(next.accessToken);
     return next;
   }

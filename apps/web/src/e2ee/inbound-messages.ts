@@ -23,6 +23,7 @@ import { VaultCorruptionError } from './vault-errors.js';
 export const INBOUND_MESSAGE_RECORD_PREFIX = '\0patches-e2ee-inbound-messages\0';
 
 const INBOUND_MESSAGE_RECORD_VERSION = 1;
+const INBOUND_MESSAGE_RECORD_VERSION_V2 = 2;
 
 /**
  * Newest-N retention per conversation. The record is rewritten whole on every drain, so
@@ -37,6 +38,8 @@ export interface InboundMessageRecord {
   readonly id: string;
   readonly senderLabel: string;
   readonly body: string;
+  /** True when received via own-device fanout from another linked device of the viewer. */
+  readonly sentByViewer?: boolean;
 }
 
 /** The slice of the vault this store needs — satisfied structurally by
@@ -46,7 +49,7 @@ export interface InboundMessageVaultAccess {
   putOpaqueRecord(key: string, value: Uint8Array): Promise<void>;
 }
 
-function recordKey(conversationId: string): string {
+export function inboundRecordKey(conversationId: string): string {
   return `${INBOUND_MESSAGE_RECORD_PREFIX}${conversationId}`;
 }
 
@@ -57,14 +60,15 @@ export function inboundMessageRow(record: InboundMessageRecord): InboxMessageRow
     id: record.id,
     senderLabel: record.senderLabel,
     body: record.body,
-    sentByViewer: false,
+    sentByViewer: record.sentByViewer === true,
   };
 }
 
 /**
- * The subset of a drain's rows worth persisting: received `message` rows only. Anything
- * `sentByViewer` came from the own-message store, and the system rows
- * (quarantine/undisplayable/history) are content-free metadata the drain delivers once.
+ * The peer-sent `message` subset of a drain's rows: excludes `sentByViewer` rows (such as
+ * local `own-messages.ts` entries) and non-chat rows (including transferred history, which
+ * have a separate display record). Received own-device fanout echoes (`sentByViewer: true`)
+ * are persisted directly by `runtime-session.ts` with `sentByViewer: true`.
  */
 export function inboundMessagesToRecords(rows: readonly InboxRow[]): InboundMessageRecord[] {
   const records: InboundMessageRecord[] = [];
@@ -75,24 +79,39 @@ export function inboundMessagesToRecords(rows: readonly InboxRow[]): InboundMess
   return records;
 }
 
-function encodeInboundMessages(records: readonly InboundMessageRecord[]): Uint8Array {
-  const writer = new ByteWriter().u8(INBOUND_MESSAGE_RECORD_VERSION).u32(records.length);
+export function encodeInboundMessages(records: readonly InboundMessageRecord[]): Uint8Array {
+  const v2 = records.some((record) => record.sentByViewer === true);
+  const writer = new ByteWriter()
+    .u8(v2 ? INBOUND_MESSAGE_RECORD_VERSION_V2 : INBOUND_MESSAGE_RECORD_VERSION)
+    .u32(records.length);
   for (const record of records) {
     writer.string(record.id).string(record.senderLabel).string(record.body);
+    if (v2) writer.u8(record.sentByViewer === true ? 1 : 0);
   }
   return writer.finish();
 }
 
 function decodeInboundMessages(bytes: Uint8Array): InboundMessageRecord[] {
   const reader = new ByteReader(bytes);
-  if (reader.u8() !== INBOUND_MESSAGE_RECORD_VERSION) throw new VaultCorruptionError();
+  const version = reader.u8();
+  if (version !== INBOUND_MESSAGE_RECORD_VERSION && version !== INBOUND_MESSAGE_RECORD_VERSION_V2) {
+    throw new VaultCorruptionError();
+  }
   const count = reader.u32();
   const records: InboundMessageRecord[] = [];
   for (let index = 0; index < count; index += 1) {
     const id = reader.string();
     const senderLabel = reader.string();
     const body = reader.string();
-    records.push({ id, senderLabel, body });
+    if (version === INBOUND_MESSAGE_RECORD_VERSION_V2) {
+      const flag = reader.u8();
+      if (flag !== 0 && flag !== 1) throw new VaultCorruptionError();
+      records.push(
+        flag === 1 ? { id, senderLabel, body, sentByViewer: true } : { id, senderLabel, body },
+      );
+    } else {
+      records.push({ id, senderLabel, body });
+    }
   }
   reader.end();
   return records;
@@ -108,7 +127,7 @@ export async function loadInboundMessages(
   vault: InboundMessageVaultAccess,
   conversationId: string,
 ): Promise<readonly InboundMessageRecord[]> {
-  const bytes = await vault.getOpaqueRecord(recordKey(conversationId));
+  const bytes = await vault.getOpaqueRecord(inboundRecordKey(conversationId));
   if (bytes === undefined) return [];
   try {
     return decodeInboundMessages(bytes);
@@ -150,7 +169,7 @@ export async function recordInboundMessages(
   if (records.length === 0) return;
   const existing = await loadInboundMessages(vault, conversationId);
   await vault.putOpaqueRecord(
-    recordKey(conversationId),
+    inboundRecordKey(conversationId),
     encodeInboundMessages(mergeInboundMessages(existing, records)),
   );
 }

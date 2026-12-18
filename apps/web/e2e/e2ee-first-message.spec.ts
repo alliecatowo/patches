@@ -1,5 +1,8 @@
 import { expect, test, type Browser, type Page, type TestInfo } from '@playwright/test';
 
+import type { api as browserApi } from '../src/api/client.js';
+import type { webE2ee as browserWebE2ee } from '../src/e2ee/web-e2ee.js';
+
 import { assertManagedWebBase } from './safety.js';
 
 const markReadRpc = '**/api/patches.v1.DirectMessageService/MarkConversationRead';
@@ -228,4 +231,116 @@ test('a recipient who is not a mutual follow is explained, not silently refused'
 
   await stranger.close();
   await alice.close();
+});
+
+test('receives unread encrypted messages outside the thread and keeps the count after reload', async ({
+  browser,
+  baseURL,
+}) => {
+  assertManagedWebBase(baseURL);
+  test.setTimeout(90_000);
+  const sender = await registerAndEnroll(browser, 'sender');
+  try {
+    const recipient = await registerAndEnroll(browser, 'recv');
+    try {
+      await followEachOther(sender, recipient);
+      await sender.page.goto('/messages?to=' + recipient.handle);
+      const compose = sender.page.getByRole('textbox', { name: 'Message body' });
+      const send = sender.page.getByRole('button', { name: 'Send', exact: true });
+      const initial = 'message read before going offline';
+      await compose.fill(initial);
+      await send.click();
+      await expect(sender.page).toHaveURL(/\/messages\/[0-9a-f-]{36}$/, { timeout: 30_000 });
+      await expect(sender.page.getByText(initial)).toBeVisible();
+
+      await recipient.page.goto('/messages');
+      const thread = recipient.page.getByRole('link', { name: new RegExp(`@${sender.handle}`) });
+      const badge = thread.getByRole('status', { name: /^\d+ unread$/ });
+      const [readResponse] = await Promise.all([
+        recipient.page.waitForResponse(markReadRpc, { timeout: 15_000 }),
+        thread.click(),
+      ]);
+      expect(readResponse.ok()).toBe(true);
+      await expect(recipient.page.getByText(initial)).toBeVisible({ timeout: 30_000 });
+
+      await recipient.page
+        .getByRole('navigation', { name: 'Primary' })
+        .getByRole('link', { name: 'Home', exact: true })
+        .click();
+      await expect(recipient.page).toHaveURL(/\/$/);
+      const context = recipient.page.context();
+      await context.setOffline(true);
+      await expect.poll(() => recipient.page.evaluate(() => navigator.onLine)).toBe(false);
+
+      const unreadMessage = 'encrypted message received while home';
+      await compose.fill(unreadMessage);
+      await send.click();
+      await expect(sender.page.getByText(unreadMessage)).toBeVisible();
+      await expect(recipient.page).toHaveURL(/\/$/);
+
+      const acknowledged = recipient.page.waitForResponse(
+        '**/api/patches.v1.E2eeService/AcknowledgeEnvelopes',
+        { timeout: 30_000 },
+      );
+      await context.setOffline(false);
+      const ack = await acknowledged;
+      expect(ack.ok()).toBe(true);
+      expect(await ack.json()).toMatchObject({ acknowledgedCount: 1 });
+      await expect(recipient.page).toHaveURL(/\/$/);
+
+      // Move only server-side read state. The actual browser never entered the thread, and its
+      // acknowledged background receive has already committed its own unread count to the vault.
+      const conversationId = new URL(sender.page.url()).pathname.slice('/messages/'.length);
+      const [markRead] = await Promise.all([
+        recipient.page.waitForResponse(markReadRpc, { timeout: 15_000 }),
+        recipient.page.evaluate(
+          async ({ clientModule, id }) => {
+            const { api } = (await import(clientModule)) as { api: typeof browserApi };
+            await api.messages.markConversationRead({ conversationId: id, throughMessageId: '' });
+          },
+          { clientModule: '/src/api/client.ts', id: conversationId },
+        ),
+      ]);
+      expect(markRead.ok()).toBe(true);
+
+      await recipient.page.reload();
+      const [listResponse] = await Promise.all([
+        recipient.page.waitForResponse(listConversationsRpc, { timeout: 15_000 }),
+        recipient.page.goto('/messages'),
+      ]);
+      expect(listResponse.ok()).toBe(true);
+      const list = (await listResponse.json()) as {
+        conversations: { unreadCount?: number }[];
+      };
+      expect(list.conversations).toHaveLength(1);
+      expect(list.conversations[0]?.unreadCount ?? 0).toBe(0);
+      await expect(badge).toHaveAccessibleName('1 unread');
+
+      await thread.click();
+      await expect(recipient.page.getByText(unreadMessage)).toBeVisible();
+      await recipient.page.reload();
+      await expect(recipient.page.getByText(unreadMessage)).toBeVisible();
+      await recipient.page.goto('/messages');
+      await expect(thread).toBeVisible();
+      await expect(
+        recipient.page.getByRole('button', { name: 'New direct message' }),
+      ).toBeVisible();
+
+      // Inspect the real device vault after reload. A missing record would also hide
+      // the badge against a node count of zero, even with broken local persistence.
+      const persistedUnread = await recipient.page.evaluate(
+        async ({ e2eeModule, id }) => {
+          const { webE2ee } = (await import(e2eeModule)) as { webE2ee: typeof browserWebE2ee };
+          return webE2ee().getUnreadCount(id);
+        },
+        { e2eeModule: '/src/e2ee/web-e2ee.ts', id: conversationId },
+      );
+      expect(persistedUnread).toBe(0);
+      await expect(badge).toHaveCount(0);
+    } finally {
+      await recipient.close();
+    }
+  } finally {
+    await sender.close();
+  }
 });

@@ -15,11 +15,12 @@
  */
 import 'fake-indexeddb/auto';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { activeDeviceIds, assertRosterNotRolledBack } from '@patches/domain';
 
 import { rosterViewFromWire } from './chain.js';
+import { loadUnread } from './conversation-unread.js';
 import {
   approveLinkOffer,
   beginDeviceLinkOffer,
@@ -29,6 +30,7 @@ import {
   revokeLinkedDevice,
 } from './device-link.js';
 import { enrollThisDevice, loadStoredEnrollment } from './enrollment.js';
+import { inboundMessageRow, loadInboundMessages } from './inbound-messages.js';
 import { E2eeSessionRuntime } from './runtime-session.js';
 import { createRatchetSessionVault, type RatchetSessionVault } from './vault.js';
 import {
@@ -335,5 +337,152 @@ describe('two-device E2EE interop (#273)', () => {
     await expect(runtimeA2.send(CONV, 'can I still talk?', 'req-a2-1')).rejects.toThrow(
       E2EE_DEVICE_REVOKED_COPY,
     );
+    vaultA1.close();
+    vaultA2.close();
+    vaultB1.close();
+  });
+
+  it('persists own-device fanout echoes durably across a vault reload without incrementing unread', async () => {
+    const nowMs = Date.UTC(2026, 0, 2);
+    const now = () => nowMs;
+    const node = createFakeE2eeNode();
+    const conv = 'conv-own-echo-reload';
+
+    const transportA1 = fakeTransport({ actorId: ACTOR_A, node });
+    const vaultA1 = await openVault();
+    await enrollThisDevice({
+      actorId: ACTOR_A,
+      transport: transportA1,
+      vault: vaultA1,
+      nowMs: now,
+    });
+    const storedA1 = await loadStoredEnrollment(vaultA1, now());
+    if (storedA1 === undefined) throw new Error('A1 must have a stored enrollment');
+    registerMessagingDevice(node, storedA1.identity);
+
+    const transportB1 = fakeTransport({ actorId: ACTOR_B, node });
+    const vaultB1 = await openVault();
+    await enrollThisDevice({
+      actorId: ACTOR_B,
+      transport: transportB1,
+      vault: vaultB1,
+      nowMs: now,
+    });
+    const storedB1 = await loadStoredEnrollment(vaultB1, now());
+    if (storedB1 === undefined) throw new Error('B1 must have a stored enrollment');
+    registerMessagingDevice(node, storedB1.identity);
+
+    vaultCounter += 1;
+    const accountA2 = {
+      origin: 'https://node.example',
+      actorId: `two-device-interop-${String(vaultCounter)}`,
+    };
+    const transportA2 = fakeTransport({ actorId: ACTOR_A, node });
+    const vaultA2 = await createRatchetSessionVault({ account: accountA2 });
+    const begin = await beginDeviceLinkOffer({
+      actorId: ACTOR_A,
+      transport: transportA2,
+      vault: vaultA2,
+      nowMs: now,
+    });
+    await approveLinkOffer({
+      actorId: ACTOR_A,
+      linkId: begin.linkId,
+      transport: transportA1,
+      vault: vaultA1,
+      nowMs: now,
+    });
+    expect(
+      await pollLinkedEnrollment({
+        actorId: ACTOR_A,
+        transport: transportA2,
+        vault: vaultA2,
+        nowMs: now,
+      }),
+    ).toBe('enrolled');
+    const storedA2 = await loadStoredEnrollment(vaultA2, now());
+    if (storedA2 === undefined) throw new Error('A2 must have a stored enrollment');
+    registerMessagingDevice(node, storedA2.identity);
+
+    const storedA1AfterLink = await loadStoredEnrollment(vaultA1, now());
+    if (storedA1AfterLink === undefined) throw new Error('A1 must still have a stored enrollment');
+
+    const runtimeA1 = new E2eeSessionRuntime({
+      vault: vaultA1,
+      identity: storedA1AfterLink.identity,
+      sendTransport: fakeMessagingSendTransport({
+        node,
+        actorId: ACTOR_A,
+        deviceId: storedA1AfterLink.identity.deviceId,
+        participantActorIds: [ACTOR_A, ACTOR_B],
+        nowMs: now,
+      }),
+      mailboxTransport: fakeMessagingMailboxTransport({
+        node,
+        deviceId: storedA1AfterLink.identity.deviceId,
+        nowMs: now,
+      }),
+      transport: transportA1,
+      refreshIntervalMs: 0,
+      nowMs: now,
+    });
+    const runtimeA2 = new E2eeSessionRuntime({
+      vault: vaultA2,
+      identity: storedA2.identity,
+      sendTransport: fakeMessagingSendTransport({
+        node,
+        actorId: ACTOR_A,
+        deviceId: storedA2.identity.deviceId,
+        participantActorIds: [ACTOR_A, ACTOR_B],
+        nowMs: now,
+      }),
+      mailboxTransport: fakeMessagingMailboxTransport({
+        node,
+        deviceId: storedA2.identity.deviceId,
+        nowMs: now,
+      }),
+      transport: transportA2,
+      refreshIntervalMs: 0,
+      nowMs: now,
+    });
+
+    await runtimeA1.send(conv, 'sent from device 1', 'req-own-echo-1');
+    expect(node.mailboxesByDevice.get(storedA2.identity.deviceId) ?? []).toHaveLength(1);
+
+    const onCommitted = vi.fn();
+    const drained = await runtimeA2.pollMailbox({ onCommitted });
+    expect(drained.error).toBeUndefined();
+    expect(drained.rows).toEqual([
+      expect.objectContaining({
+        kind: 'message',
+        senderLabel: 'you',
+        body: 'sent from device 1',
+        sentByViewer: true,
+      }),
+    ]);
+    // The envelope is acknowledged off the node — nothing can redeliver it after reload.
+    expect(node.mailboxesByDevice.get(storedA2.identity.deviceId) ?? []).toHaveLength(0);
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(await loadUnread(vaultA2, conv)).toBeUndefined();
+    vaultA2.close();
+
+    // Simulate reload: open a fresh IndexedDB vault handle for Device 2.
+    const reopenedA2 = await createRatchetSessionVault({ account: accountA2 });
+    try {
+      const storedRows = (await loadInboundMessages(reopenedA2, conv)).map(inboundMessageRow);
+      expect(storedRows).toEqual([
+        expect.objectContaining({
+          kind: 'message',
+          senderLabel: 'you',
+          body: 'sent from device 1',
+          sentByViewer: true,
+        }),
+      ]);
+      expect(await loadUnread(reopenedA2, conv)).toBeUndefined();
+    } finally {
+      reopenedA2.close();
+      vaultA1.close();
+      vaultB1.close();
+    }
   });
 });

@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import { IndexedDbRatchetVaultStore, TypedRatchetVault } from './vault.js';
 import {
+  encodeInboundMessages,
   INBOUND_MESSAGE_RETENTION,
   inboundMessageRow,
   inboundMessagesToRecords,
@@ -95,7 +96,7 @@ describe('inbound-message vault store', () => {
     expect(stored[0]?.id).toBe('env-3');
   });
 
-  it('maps a stored record back to a render-ready, non-viewer row', () => {
+  it('maps a stored record back to a render-ready row preserving sentByViewer', () => {
     expect(inboundMessageRow({ id: 'env-1', senderLabel: '@peer', body: 'theirs' })).toEqual({
       kind: 'message',
       id: 'env-1',
@@ -103,6 +104,62 @@ describe('inbound-message vault store', () => {
       body: 'theirs',
       sentByViewer: false,
     });
+    expect(
+      inboundMessageRow({ id: 'env-2', senderLabel: 'you', body: 'echo', sentByViewer: true }),
+    ).toEqual({
+      kind: 'message',
+      id: 'env-2',
+      senderLabel: 'you',
+      body: 'echo',
+      sentByViewer: true,
+    });
+  });
+
+  it('encodes v1 when no viewer rows are present and v2 when any row has sentByViewer: true', async () => {
+    const peerOnly = encodeInboundMessages([
+      { id: 'env-1', senderLabel: '@peer', body: 'theirs' },
+      { id: 'env-2', senderLabel: '@peer', body: 'also theirs', sentByViewer: false },
+    ]);
+    expect(peerOnly[0]).toBe(1);
+
+    const mixed = encodeInboundMessages([
+      { id: 'env-1', senderLabel: '@peer', body: 'theirs' },
+      { id: 'env-2', senderLabel: 'you', body: 'from other device', sentByViewer: true },
+    ]);
+    expect(mixed[0]).toBe(2);
+
+    const vault = memoryVault();
+    await recordInboundMessages(vault, 'conv-v1', [
+      { id: 'env-1', senderLabel: '@peer', body: 'theirs' },
+    ]);
+    expect(await loadInboundMessages(vault, 'conv-v1')).toEqual([
+      { id: 'env-1', senderLabel: '@peer', body: 'theirs' },
+    ]);
+
+    await recordInboundMessages(vault, 'conv-v2', [
+      { id: 'env-1', senderLabel: '@peer', body: 'theirs' },
+      { id: 'env-2', senderLabel: 'you', body: 'from other device', sentByViewer: true },
+    ]);
+    // Peer rows omit sentByViewer on decode; viewer rows retain sentByViewer: true.
+    expect(await loadInboundMessages(vault, 'conv-v2')).toEqual([
+      { id: 'env-1', senderLabel: '@peer', body: 'theirs' },
+      { id: 'env-2', senderLabel: 'you', body: 'from other device', sentByViewer: true },
+    ]);
+  });
+
+  it('fails closed on an invalid v2 sentByViewer flag byte', async () => {
+    const vault = memoryVault();
+    await recordInboundMessages(vault, 'conv', [
+      { id: 'env-1', senderLabel: 'you', body: 'echo', sentByViewer: true },
+    ]);
+    for (const [key, value] of vault.records) {
+      expect(value[0]).toBe(2);
+      const corrupted = value.slice();
+      corrupted[corrupted.length - 1] = 2;
+      vault.records.set(key, corrupted);
+    }
+
+    await expect(loadInboundMessages(vault, 'conv')).rejects.toBeInstanceOf(VaultCorruptionError);
   });
 
   it('fails closed rather than reporting an empty history for an undecodable record', async () => {
@@ -151,6 +208,39 @@ describe('inbound-message vault store', () => {
         senderLabel: '@peer',
         body: 'received before the reload',
         sentByViewer: false,
+      },
+    ]);
+  });
+
+  it('preserves sentByViewer: true across a closed and reopened IndexedDB vault', async () => {
+    const account = { origin: 'https://node.example', actorId: 'actor-inbound-viewer-echo' };
+    const first = new TypedRatchetVault(new IndexedDbRatchetVaultStore({ account }));
+    await first.open();
+    await recordInboundMessages(first, 'conv', [
+      { id: 'env-1', senderLabel: '@peer', body: 'peer message' },
+      { id: 'env-2', senderLabel: 'you', body: 'linked device echo', sentByViewer: true },
+    ]);
+    first.close();
+
+    const second = new TypedRatchetVault(new IndexedDbRatchetVaultStore({ account }));
+    await second.open();
+    const rows = (await loadInboundMessages(second, 'conv')).map(inboundMessageRow);
+    second.close();
+
+    expect(rows).toEqual([
+      {
+        kind: 'message',
+        id: 'env-1',
+        senderLabel: '@peer',
+        body: 'peer message',
+        sentByViewer: false,
+      },
+      {
+        kind: 'message',
+        id: 'env-2',
+        senderLabel: 'you',
+        body: 'linked device echo',
+        sentByViewer: true,
       },
     ]);
   });

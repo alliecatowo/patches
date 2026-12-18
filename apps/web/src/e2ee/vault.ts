@@ -95,7 +95,11 @@ export interface RatchetVaultStore {
   getRecord(sessionId: string): Promise<Uint8Array | undefined>;
   stageRecord(sessionId: string, next: Uint8Array): Promise<void>;
   confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void>;
-  updateRecord(sessionId: string, next: Uint8Array): Promise<void>;
+  updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void>;
   deleteRecord(sessionId: string): Promise<void>;
   wipe(): Promise<void>;
   close(): void;
@@ -560,20 +564,21 @@ export class IndexedDbRatchetVaultStore implements RatchetVaultStore {
     });
   }
 
-  async updateRecord(sessionId: string, next: Uint8Array): Promise<void> {
+  async updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
     await this.mutate((sessions) => {
-      if (!sessions.has(sessionId)) {
-        sessions.set(sessionId, { live: next.slice(), staged: undefined });
-        return;
+      if (associated?.has(sessionId)) {
+        throw new VaultTransactionError('Associated records cannot replace the ratchet record.');
       }
-      const updated = withRecord(sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
+      for (const [key, value] of [[sessionId, next] as const, ...(associated ?? [])]) {
+        if (sessions.get(key)?.staged !== undefined) {
           throw new VaultTransactionError('Confirm the pending staged send before updating.');
         }
-        return { live: next.slice(), staged: undefined };
-      });
-      sessions.clear();
-      for (const [key, value] of updated) sessions.set(key, value);
+        sessions.set(key, { live: value.slice(), staged: undefined });
+      }
     });
   }
 
@@ -634,7 +639,11 @@ export interface RatchetSessionVault {
   /** Promotes the staged send (optionally through a successor derived from it). */
   confirmSend(sessionId: string, successor?: DoubleRatchetState): Promise<void>;
   /** Session creation or receive-side advance; forbidden while a send is staged. */
-  applyUpdate(sessionId: string, next: DoubleRatchetState): Promise<void>;
+  applyUpdate(
+    sessionId: string,
+    next: DoubleRatchetState,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void>;
   /** Drops one session's state — the local half of the resync/recovery path. */
   deleteSession(sessionId: string): Promise<void>;
   /** Opaque non-ratchet record access (the enrollment record). Keys must never
@@ -680,9 +689,13 @@ export class TypedRatchetVault implements RatchetSessionVault {
     if (successor !== undefined) disposeRatchetState(successor);
   }
 
-  async applyUpdate(sessionId: string, next: DoubleRatchetState): Promise<void> {
+  async applyUpdate(
+    sessionId: string,
+    next: DoubleRatchetState,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
     const encoded = encodeRatchetState(next);
-    await this.store.updateRecord(sessionId, encoded);
+    await this.store.updateRecord(sessionId, encoded, associated);
     disposeRatchetState(next);
   }
 

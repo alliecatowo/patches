@@ -5,7 +5,7 @@
  *
  * Only conversations this browser has actually engaged are present in the returned map
  * (a locally-read thread is present with `0`); a missing key MEANS "no local record —
- * fall back to the server count" (`mergeUnread`). Re-loads whenever the id set changes.
+ * fall back to the server count" (`mergeUnread`). Re-loads when the id set or committed unread changes.
  */
 import { useEffect, useState } from 'react';
 
@@ -18,6 +18,11 @@ export function useLocalUnreadCounts(
   conversationIds: readonly string[],
   enabled: boolean,
 ): LocalUnreadMap {
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    return webE2ee().subscribeUnread(() => setRevision((previous) => previous + 1));
+  }, [enabled]);
   const [local, setLocal] = useState<LocalUnreadMap>(new Map());
   // Reset synchronously in render when the list becomes unavailable (sign-out, vault
   // loss) rather than in an effect — the same documented pattern `useE2eeVaultAccess`
@@ -52,7 +57,7 @@ export function useLocalUnreadCounts(
     return () => {
       cancelled = true;
     };
-  }, [enabled, key]);
+  }, [enabled, key, revision]);
 
   return local;
 }

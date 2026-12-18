@@ -8,7 +8,7 @@
 import 'fake-indexeddb/auto';
 
 import { randomBytes } from '@patches/crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   IndexedDbRatchetVaultStore,
@@ -189,6 +189,54 @@ describe('IndexedDbRatchetVaultStore', () => {
       VaultTransactionError,
     );
     store.close();
+  });
+
+  it('commits receive state and associated records together across reopen', async () => {
+    const first = newStore();
+    await first.open();
+    const previous = new Uint8Array([1]);
+    const advanced = new Uint8Array([2]);
+    const history = new Uint8Array([3]);
+    const unread = new Uint8Array([4]);
+    const associated = new Map([
+      ['history', history],
+      ['unread', unread],
+    ]);
+    await first.updateRecord('session', previous);
+    const put = Reflect.get<IDBObjectStore, 'put'>(IDBObjectStore.prototype, 'put');
+    const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key?: IDBValidKey,
+    ) {
+      const request = put.call(this, value, key);
+      this.transaction.abort();
+      return request;
+    });
+    try {
+      await expect(first.updateRecord('session', advanced, associated)).rejects.toThrow();
+    } finally {
+      fault.mockRestore();
+    }
+    expect(await first.getRecord('session')).toEqual(previous);
+    expect(await first.getRecord('history')).toBeUndefined();
+    expect(await first.getRecord('unread')).toBeUndefined();
+    first.close();
+
+    const retry = newStore();
+    await retry.open();
+    expect(await retry.getRecord('session')).toEqual(previous);
+    expect(await retry.getRecord('history')).toBeUndefined();
+    expect(await retry.getRecord('unread')).toBeUndefined();
+    await retry.updateRecord('session', advanced, associated);
+    retry.close();
+
+    const reopened = newStore();
+    await reopened.open();
+    expect(await reopened.getRecord('session')).toEqual(advanced);
+    expect(await reopened.getRecord('history')).toEqual(history);
+    expect(await reopened.getRecord('unread')).toEqual(unread);
+    reopened.close();
   });
 
   it('fails closed when the sealed document has been tampered with', async () => {
