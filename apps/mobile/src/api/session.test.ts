@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  * top-level statement in this file (including plain `const`s), so anything it references
  * has to be created inside `vi.hoisted` instead of a normal top-level `const`.
  */
-const { state, sessionManagerMock, getCurrentSession } = vi.hoisted(() => {
+const { state, sessionManagerMock, getCurrentSession, logout, credentialLoad } = vi.hoisted(() => {
   const hoistedState: { accessToken: string | undefined } = { accessToken: undefined };
   return {
     state: hoistedState,
@@ -31,13 +31,16 @@ const { state, sessionManagerMock, getCurrentSession } = vi.hoisted(() => {
       }),
     },
     getCurrentSession: vi.fn(),
+    logout: vi.fn(),
+    credentialLoad: vi.fn(),
   };
 });
 
 // `vi.mock` is hoisted above every import in this file by vitest, so `./session.js` below
 // (a plain static import) already sees the mocked `./client.js` when it evaluates.
 vi.mock('./client.js', () => ({
-  api: { auth: { getCurrentSession } },
+  api: { auth: { getCurrentSession, logout } },
+  credentialStore: { load: credentialLoad },
   sessionManager: sessionManagerMock,
   setSessionDeadHandler: vi.fn(),
 }));
@@ -56,9 +59,15 @@ function actor(handle: string) {
 
 describe('mobile session store', () => {
   beforeEach(() => {
-    state.accessToken = undefined;
-    getCurrentSession.mockReset();
     vi.clearAllMocks();
+    state.accessToken = undefined;
+    sessionManagerMock.clear.mockReset().mockImplementation(() => {
+      state.accessToken = undefined;
+      return Promise.resolve();
+    });
+    getCurrentSession.mockReset();
+    logout.mockReset().mockResolvedValue({});
+    credentialLoad.mockReset().mockResolvedValue(undefined);
   });
 
   it('establishSession persists tokens and sets the current actor', async () => {
@@ -77,14 +86,70 @@ describe('mobile session store', () => {
     expect(getCurrentActor()?.handle).toBe('allie');
   });
 
-  it('signOut clears the token store and the current actor', async () => {
+  it('signOut revokes the stored refresh token before clearing the local session', async () => {
+    credentialLoad.mockResolvedValue({ accessToken: 'a', refreshToken: 'refresh-1' });
     await establishSession(
       create(SessionSchema, { accessToken: 'a', refreshToken: 'r', actor: actor('allie') }),
     );
 
-    await signOut();
+    const result = await signOut();
 
+    expect(logout).toHaveBeenCalledWith({ refreshToken: 'refresh-1' }, { timeoutMs: 5_000 });
     expect(sessionManagerMock.clear).toHaveBeenCalled();
+    expect(getCurrentActor()).toBeNull();
+    expect(result).toEqual({ serverRevoked: true, localCleared: true });
+  });
+
+  it('coalesces concurrent sign-out taps into one server request and one local clear', async () => {
+    credentialLoad.mockResolvedValue({ accessToken: 'a', refreshToken: 'refresh-1' });
+    let finishLogout!: () => void;
+    logout.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finishLogout = resolve;
+      }),
+    );
+
+    const first = signOut();
+    const second = signOut();
+    expect(second).toBe(first);
+    await vi.waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
+
+    finishLogout();
+    await Promise.all([first, second]);
+    expect(sessionManagerMock.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears locally when the server is offline', async () => {
+    credentialLoad.mockResolvedValue({ accessToken: 'a', refreshToken: 'refresh-1' });
+    logout.mockRejectedValue(new Error('offline'));
+    await establishSession(
+      create(SessionSchema, { accessToken: 'a', refreshToken: 'r', actor: actor('allie') }),
+    );
+
+    await expect(signOut()).resolves.toEqual({ serverRevoked: false, localCleared: true });
+    expect(sessionManagerMock.clear).toHaveBeenCalledTimes(1);
+    expect(getCurrentActor()).toBeNull();
+  });
+
+  it('clears locally when secure credential reading fails and skips server logout', async () => {
+    credentialLoad.mockRejectedValue(new Error('SecureStore unavailable'));
+    await establishSession(
+      create(SessionSchema, { accessToken: 'a', refreshToken: 'r', actor: actor('allie') }),
+    );
+
+    await expect(signOut()).resolves.toEqual({ serverRevoked: false, localCleared: true });
+    expect(logout).not.toHaveBeenCalled();
+    expect(sessionManagerMock.clear).toHaveBeenCalledTimes(1);
+    expect(getCurrentActor()).toBeNull();
+  });
+
+  it('clears the actor even if secure credential deletion fails', async () => {
+    await establishSession(
+      create(SessionSchema, { accessToken: 'a', refreshToken: 'r', actor: actor('allie') }),
+    );
+    sessionManagerMock.clear.mockRejectedValue(new Error('SecureStore unavailable'));
+
+    await expect(signOut()).resolves.toEqual({ serverRevoked: true, localCleared: false });
     expect(getCurrentActor()).toBeNull();
   });
 

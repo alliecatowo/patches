@@ -21,7 +21,7 @@ const BASE_URL = env['EXPO_PUBLIC_PATCHES_API_BASE'] ?? 'http://localhost:8080';
 const CLIENT_NAME = 'mobile';
 const CLIENT_VERSION = '0.1.0';
 
-const credentialStore = new SecureCredentialStore(BASE_URL);
+export const credentialStore = new SecureCredentialStore(BASE_URL);
 
 // A transport with no auth interceptor, used only by `sessionManager`'s own
 // `RefreshSession` call — reusing the authed transport below would recurse forever were an
