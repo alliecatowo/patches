@@ -1,9 +1,12 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { create } from '@bufbuild/protobuf';
+import { ActorSchema } from '@patches/proto/es';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { clearActorSession, setActorSession } from '../api/session.js';
 import { resetWebReporterForTests } from '../lib/diagnosticsReporter.js';
-import { CLIPBOARD_DEADLINE_MS, IssueReporter } from './IssueReporter.js';
+import { IssueReporter } from './IssueReporter.js';
 
 function renderReporter(
   props: Parameters<typeof IssueReporter>[0] = {},
@@ -54,7 +57,7 @@ describe('IssueReporter', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
-    vi.useRealTimers();
+    clearActorSession();
   });
 
   it('renders the affordance in both variants and opens the modal', () => {
@@ -69,14 +72,14 @@ describe('IssueReporter', () => {
     renderReporter({ variant: 'inline' });
     fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
     expect(screen.getByRole('dialog')).toBeInTheDocument();
-    expect(screen.getByText(/Message contents are never included/)).toBeInTheDocument();
+    expect(screen.getByText(/Downloading works offline/)).toBeInTheDocument();
   });
 
   it('keeps the @handle checkbox opt-in (off by default)', () => {
+    setActorSession(create(ActorSchema, { handle: 'lab-reporter' }));
     renderReporter();
     fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
-    const checkbox: HTMLInputElement = screen.getByLabelText(/include my @/i);
-    expect(checkbox.checked).toBe(false);
+    expect(screen.getByRole('checkbox', { name: 'Include my handle' })).not.toBeChecked();
   });
 
   it('opens immediately when autoOpen is set (error-boundary invitation)', () => {
@@ -89,86 +92,44 @@ describe('IssueReporter', () => {
   it('copy invites bugs, jank and ideas alike', () => {
     renderReporter();
     fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
-    expect(screen.getByText('What happened — bug, jank, or idea? (optional)')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText(/feature you wish existed/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Report an issue' })).toHaveAttribute(
-      'title',
-      'Bug, jank, or feature idea — anything counts',
-    );
+    expect(screen.getByLabelText('What happened? (optional)')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/feature you’d like/i)).toBeInTheDocument();
   });
 
-  // B-151: there is no report backend — the save is local (download + clipboard)
-  // and must always resolve, even with zero user input.
-  it('saves a zero-input report locally — download + clipboard — and always resolves', async () => {
+  it('requests a local download without accessing the clipboard', () => {
     const clicks = stubDownload();
-    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    const writeText = vi.fn();
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     renderReporter();
     fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save report' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Download report' }));
 
-    await waitFor(() => expect(screen.getByText(/Saved patches-report\.json/)).toBeInTheDocument());
-    expect(screen.getByText(/copied the JSON to your clipboard/)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Look for patches-report.json');
+    expect(screen.getByRole('link', { name: 'new GitHub issue' })).toBeInTheDocument();
     expect(clicks.count).toBe(1);
-    expect(screen.queryByText('Saving…')).toBeNull();
-
-    expect(writeText).toHaveBeenCalledTimes(1);
-    const copied = JSON.parse(writeText.mock.calls[0]?.[0] ?? '{}') as {
-      app: string;
-      notes?: string;
-    };
-    expect(copied.app).toBe('web');
-    expect(copied.notes).toBeUndefined(); // zero input still saves — description optional
+    expect(writeText).not.toHaveBeenCalled();
   });
 
-  it('still resolves download-only when no clipboard pathway exists', async () => {
-    const clicks = stubDownload();
-    vi.stubGlobal('navigator', {});
-    renderReporter();
-    fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save report' }));
-
-    await waitFor(() => expect(screen.getByText(/Saved patches-report\.json/)).toBeInTheDocument());
-    expect(screen.getByText(/clipboard copy was unavailable/)).toBeInTheDocument();
-    expect(clicks.count).toBe(1);
-    expect(screen.getByRole('button', { name: 'Save report' })).toBeEnabled();
-  });
-
-  it('never gets stuck saving: a hung clipboard write resolves at the deadline (B-151)', async () => {
-    vi.useFakeTimers();
-    const clicks = stubDownload();
-    const writeText = vi.fn().mockImplementation(() => new Promise<void>(() => undefined));
-    vi.stubGlobal('navigator', { clipboard: { writeText } });
-    renderReporter();
-    fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save report' }));
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(CLIPBOARD_DEADLINE_MS + 100);
-    });
-    expect(screen.getByText(/Saved patches-report\.json/)).toBeInTheDocument();
-    expect(clicks.count).toBe(1);
-    expect(screen.queryByText('Sending…')).toBeNull();
-    expect(screen.queryByText('Saving…')).toBeNull();
-  });
-
-  it('surfaces a save error, keeps the description, and clears the saving state (B-151)', async () => {
-    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+  it('keeps the description available when a download cannot start', () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
       throw new Error('blob storage full');
     });
-    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn() } });
     renderReporter();
     fireEvent.click(screen.getByRole('button', { name: 'Report an issue' }));
     fireEvent.change(screen.getByLabelText(/What happened/), {
       target: { value: 'composer ate my draft' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save report' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Download report' }));
 
-    await waitFor(() => expect(screen.getByText(/Could not save the report/)).toBeInTheDocument());
-    expect(screen.getByText(/blob storage full/)).toBeInTheDocument();
-    expect(screen.queryByText('Saving…')).toBeNull();
+    expect(screen.getByText(/The report couldn’t download/)).toBeInTheDocument();
     expect(screen.getByLabelText(/What happened/)).toHaveValue('composer ate my draft');
-    expect(screen.getByRole('button', { name: 'Save report' })).toBeEnabled();
+
+    createObjectURL.mockRestore();
+    const clicks = stubDownload();
+    fireEvent.click(screen.getByRole('button', { name: 'Download report' }));
+    expect(screen.getByRole('status')).toHaveTextContent('Look for patches-report.json');
+    expect(screen.queryByText(/The report couldn’t download/)).not.toBeInTheDocument();
+    expect(clicks.count).toBe(1);
   });
 
   it('closing on /report returns to the previous screen (B-152)', () => {
@@ -216,8 +177,28 @@ describe('IssueReporter', () => {
     fireEvent.change(input);
 
     await waitFor(() =>
-      expect(screen.getByText('the image could not be read')).toBeInTheDocument(),
+      expect(screen.getByText('The image could not be read.')).toBeInTheDocument(),
     );
+  });
+
+  it('cycles past the hidden file input and restores focus to the opener', () => {
+    renderReporter();
+    const trigger = screen.getByRole('button', { name: 'Report an issue' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const field = screen.getByRole('textbox');
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: 'Tab' });
+    const attach = screen.getByRole('button', { name: 'Attach screenshot' });
+    expect(attach).toHaveFocus();
+    fireEvent.keyDown(attach, { key: 'Tab', shiftKey: true });
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: 'Tab', shiftKey: true });
+    expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement);
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(trigger).toHaveFocus();
   });
 
   it('closes modal on Escape key press and backdrop click', () => {
