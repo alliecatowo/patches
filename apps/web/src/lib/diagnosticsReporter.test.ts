@@ -26,7 +26,7 @@ describe('web diagnostics reporter', () => {
     for (let i = 0; i < 130; i += 1) recordRoute(`/route-${String(i)}`);
     const crumbs = webBreadcrumbs();
     expect(crumbs.length).toBeLessThanOrEqual(100);
-    expect(crumbs.at(-1)?.detail).toContain('/route-129');
+    expect(crumbs.at(-1)?.detail).toBe('#130 /:handle');
   });
 
   it('truncates breadcrumb detail to a safe length', () => {
@@ -140,18 +140,64 @@ describe('breadcrumb persistence across reloads (B-162)', () => {
 
   it('restores the trail flushed on pagehide after a simulated reload', () => {
     installGlobalCollectors();
-    recordRoute('/timeline');
+    recordRoute('/messages/synthetic-thread');
     recordWebBreadcrumb('console-error', 'rpc status 14');
     window.dispatchEvent(new Event('pagehide'));
 
     resetWebReporterForTests(); // fresh page: empty ring, sessionStorage intact
     installGlobalCollectors();
     const details = webBreadcrumbs().map((crumb) => crumb.detail);
-    expect(details).toContain('#1 /timeline');
+    expect(details).toContain('#1 /messages/:id');
     expect(details).toContain('rpc status 14');
     // Route numbering continues across the reload instead of restarting at #1.
     recordRoute('/settings');
-    expect(webBreadcrumbs().at(-1)?.detail).toBe('#2 /settings');
+    expect(webBreadcrumbs().at(-1)?.detail).toBe('#2 /settings/:section');
+  });
+
+  it('keeps normalized route details and other breadcrumbs across successive restores', () => {
+    const at = '2026-08-25T00:00:00.000Z';
+    const legacyDetails = [
+      '#4 /%40synthetic-profile',
+      '#5 /page/synthetic-handle/synthetic-slug',
+      '#6 /p/synthetic-post?tag=synthetic-query',
+      '#7 /unrecognized/synthetic-nested/route',
+      '#9999999999999999 /messages/synthetic-malformed',
+    ];
+    const safeDetails = [
+      '#4 /:handle',
+      '#5 /page/:handle/:slug',
+      '#6 /p/:id',
+      '#7 /:unknown',
+      '/:unknown',
+    ];
+    const error = { at, kind: 'console-error', detail: 'rpc status 14' };
+    window.sessionStorage.setItem(
+      DIAGNOSTICS_BREADCRUMB_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        routeCounter: 7,
+        crumbs: [...legacyDetails.map((detail) => ({ at, kind: 'route', detail })), error],
+      }),
+    );
+
+    installGlobalCollectors();
+
+    const safeCrumbs = [...safeDetails.map((detail) => ({ at, kind: 'route', detail })), error];
+    expect(buildWebDiagnosticsBundle({}).breadcrumbs).toEqual(safeCrumbs);
+    expect(window.sessionStorage.getItem(DIAGNOSTICS_BREADCRUMB_STORAGE_KEY)).toBe(
+      JSON.stringify({ v: 1, routeCounter: 7, crumbs: safeCrumbs }),
+    );
+
+    resetWebReporterForTests();
+    installGlobalCollectors();
+    expect(buildWebDiagnosticsBundle({}).breadcrumbs).toEqual(safeCrumbs);
+
+    recordRoute('/t/synthetic-tag');
+    expect(webBreadcrumbs().at(-1)?.detail).toBe('#8 /t/:tag');
+    window.dispatchEvent(new Event('pagehide'));
+    expect(window.sessionStorage.getItem(DIAGNOSTICS_BREADCRUMB_STORAGE_KEY)).not.toContain(
+      'synthetic-',
+    );
   });
 
   it('feeds the restored trail into the report bundle', () => {
@@ -175,12 +221,12 @@ describe('breadcrumb persistence across reloads (B-162)', () => {
     expect(stored).not.toBeNull();
     const envelope = JSON.parse(stored ?? '') as { crumbs: { detail: string }[] };
     expect(envelope.crumbs).toHaveLength(MAX_DIAGNOSTICS_BREADCRUMBS);
-    expect(envelope.crumbs.at(-1)?.detail).toContain('/long-129');
+    expect(envelope.crumbs.at(-1)?.detail).toBe('#130 /:handle');
 
     resetWebReporterForTests();
     installGlobalCollectors();
     expect(webBreadcrumbs()).toHaveLength(MAX_DIAGNOSTICS_BREADCRUMBS);
-    expect(webBreadcrumbs().at(-1)?.detail).toContain('/long-129');
+    expect(webBreadcrumbs().at(-1)?.detail).toBe('#130 /:handle');
   });
 
   it('discards a corrupt stored payload silently and starts empty', () => {
