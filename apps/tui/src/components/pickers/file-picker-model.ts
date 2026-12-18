@@ -228,6 +228,27 @@ export function clipPickerLine(value: string, columns: number): string {
   return `${clipped}…`;
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/** Keep the current directory or the text being edited visible on narrow terminals. */
+export function clipPickerPath(path: string, columns: number): string {
+  const label = 'Path: ';
+  const safe = sanitizePickerLine(path);
+  const budget = Math.trunc(columns) - label.length;
+  if (budget < 1) return clipPickerLine(label + safe, columns);
+  if (stringWidth(safe) <= budget) return label + safe;
+
+  let suffix = '';
+  const segments = graphemes.segment(safe);
+  for (let end = safe.length; end > 0;) {
+    const part = segments.containing(end - 1);
+    if (!part || stringWidth(part.segment + suffix) > budget - 1) break;
+    suffix = part.segment + suffix;
+    end = part.index;
+  }
+  return label + '…' + suffix;
+}
+
 function commonCaseInsensitivePrefix(values: readonly string[]): string {
   const first = values[0] ?? '';
   let length = first.length;

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { render } from 'ink-testing-library';
@@ -67,11 +67,13 @@ afterEach(async () => {
 
 describe('FilePicker', () => {
   it('renders directories before files, includes parent, navigates with j/k/arrows, and toggles hidden', async () => {
+    directory = join(directory, 'long-directory-name-for-fixed-width-navigation');
+    await mkdir(directory);
     await mkdir(join(directory, 'Beta'));
     await mkdir(join(directory, 'alpha'));
     await writeFile(join(directory, 'zeta.png'), 'z');
     await writeFile(join(directory, '.secret.png'), 'secret');
-    const rendered = render(<FilePicker {...pickerProps()} />);
+    const rendered = render(<FilePicker {...pickerProps({ columns: 42 })} />);
 
     await settle();
     const initial = rendered.lastFrame() ?? '';
@@ -89,7 +91,10 @@ describe('FilePicker', () => {
     rendered.stdin.write(KEY.up);
     rendered.stdin.write(KEY.enter);
     await settle();
-    expect(rendered.lastFrame()).toContain(`Path: ${join(directory, 'alpha')}`);
+    const pathLine = rendered.lastFrame()?.split('\n')[1] ?? '';
+    expect(pathLine.startsWith('Path: …')).toBe(true);
+    expect(pathLine.endsWith(`${sep}alpha${sep}`)).toBe(true);
+    expect(stringWidth(pathLine)).toBeLessThanOrEqual(42);
     expect(rendered.lastFrame()).toContain('> ../');
   });
 

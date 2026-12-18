@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   clipPickerLine,
+  clipPickerPath,
   completePath,
   completionContext,
   extensionPolicyError,
@@ -111,6 +112,18 @@ describe('file picker policy and terminal bounds', () => {
     expect(mimePolicyError('image/png', ['image/*'])).toBeNull();
     expect(mimePolicyError('text/plain', ['image/png'])).toContain('text/plain');
     expect(mimePolicyError(undefined, ['image/*'])).toContain('could not be determined');
+  });
+
+  it('shows the end of long paths without splitting graphemes or emitting controls', () => {
+    expect(clipPickerPath('/tmp/a', 12)).toBe('Path: /tmp/a');
+    expect(clipPickerPath('/tmp/long/path/alpha', 13)).toBe('Path: …/alpha');
+    expect(clipPickerPath('/tmp/long/path/界', 9)).toBe('Path: …界');
+    expect(clipPickerPath('/tmp/long/path/👩‍💻', 9)).toBe('Path: …👩‍💻');
+    expect(clipPickerPath('/tmp/long/path/e\u0301', 8)).toBe('Path: …e\u0301');
+    expect(clipPickerPath('/tmp/long/path/\u001bX', 9)).toBe('Path: …?X');
+    for (let width = 0; width < 18; width += 1) {
+      expect(stringWidth(clipPickerPath('/tmp/long/path/界', width))).toBeLessThanOrEqual(width);
+    }
   });
 
   it('makes control characters visible and clips every line to the cell budget', () => {

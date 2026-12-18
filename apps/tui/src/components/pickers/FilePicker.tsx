@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type ReactElement } from 'react';
 
 import {
   clipPickerLine,
+  clipPickerPath,
   completePath,
   completionContext,
   extensionPolicyError,
@@ -339,7 +340,7 @@ export function FilePicker({
     error ?? (loading ? 'Loading directory…' : `${String(Math.max(0, entries.length - 1))} items`);
   const lines = [
     `File picker · ${mode === 'path' ? 'path entry' : 'browse'} · hidden ${showHidden ? 'on' : 'off'}`,
-    `Path: ${pathInput}`,
+    clipPickerPath(pathInput, width),
     ...visibleEntries.map((entry, index) => {
       const absoluteIndex = start + index;
       const suffix = entry.kind === 'directory' ? sep : '';
