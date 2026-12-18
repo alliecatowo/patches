@@ -562,7 +562,12 @@ export function ComposeRoute(): JSX.Element {
             className={styles['counterWrap']}
             role="status"
             aria-live="polite"
-            aria-label={`${maxChars - body.length} characters remaining`}
+            aria-atomic="true"
+            aria-label={
+              isOverLimit
+                ? `${body.length - maxChars} characters over limit`
+                : `${maxChars - body.length} characters remaining`
+            }
           >
             <svg
               className={styles['ringSvg']}
@@ -589,7 +594,10 @@ export function ComposeRoute(): JSX.Element {
               />
             </svg>
             {isNearLimit || isOverLimit ? (
-              <span className={`${styles['charCount']} ${isOverLimit ? styles['overLimit'] : ''}`}>
+              <span
+                className={`${styles['charCount']} ${isOverLimit ? styles['overLimit'] : ''}`}
+                aria-hidden="true"
+              >
                 {maxChars - body.length}
               </span>
             ) : null}
