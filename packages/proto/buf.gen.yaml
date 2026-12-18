@@ -9,6 +9,9 @@ plugins:
       # is done at runtime by @grpc/proto-loader on both server and client.
       - nestJs=true
       - addGrpcMetadata=true
+      # Nest fills later parameters through decorators such as @CurrentSession.
+      # The third argument is not always a raw grpc-js ServerUnaryCall.
+      - addNestjsRestParameter=true
       # `useDate=false` + `forceLong=string` (NOT the `useDate=true` the research
       # note suggests): proto-loader is the actual (de)serializer here and it does
       # not convert google.protobuf.Timestamp to a JS Date — it yields
