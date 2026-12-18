@@ -208,4 +208,43 @@ describe('ViewsBar new-view picker', () => {
     await tick();
     expect(create).not.toHaveBeenCalled();
   });
+
+  it('keeps a typed name when switching between fieldless kinds', async () => {
+    const { stdin, lastFrame, create, type } = setup();
+    await tick();
+    stdin.write('v');
+    await tick();
+    stdin.write(LEFT); // local
+    await tick();
+    await type('Mine');
+    stdin.write(LEFT); // home
+    await tick();
+    expect(lastFrame()).toContain('[home]');
+    stdin.write('\r');
+    await tick();
+    expect(create).toHaveBeenCalledWith(KEY, 'Mine', { kind: 'home' });
+  });
+
+  it('requires the new field before creating when switching from a nonempty name', async () => {
+    const { stdin, lastFrame, create, type } = setup();
+    await tick();
+    stdin.write('v');
+    await tick();
+    stdin.write(LEFT); // local
+    await tick();
+    await type('Mine');
+    stdin.write(RIGHT); // tag: requires a field again
+    await tick();
+    expect(lastFrame()).toContain('[tag]');
+    expect(lastFrame()).not.toContain('name:');
+    stdin.write('\r');
+    await tick();
+    expect(create).not.toHaveBeenCalled();
+    stdin.write(LEFT); // local: returns to the name step with the typed name intact
+    await tick();
+    expect(lastFrame()).toContain('[local]');
+    stdin.write('\r');
+    await tick();
+    expect(create).toHaveBeenCalledWith(KEY, 'Mine', { kind: 'local' });
+  });
 });
