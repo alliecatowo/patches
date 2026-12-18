@@ -16,6 +16,6 @@ export default defineConfig({
     '@opentelemetry/exporter-trace-otlp-http',
     '@opentelemetry/resources',
     '@opentelemetry/semantic-conventions',
-    '@opentelemetry/sdk-trace-base',
+    '@opentelemetry/sdk-trace',
   ],
 });
