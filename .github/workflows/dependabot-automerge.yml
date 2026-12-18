@@ -4,10 +4,16 @@ name: Dependabot auto-merge
 # Patch and minor updates are approved and set to auto-merge; GitHub then merges
 # them only once the branch's REQUIRED status checks pass (see the `require-ci`
 # ruleset), so a PR that breaks CI never lands. Major updates are labelled and
-# left for a human. pull_request_target is safe here: this job never checks out
-# or runs code from the PR, it only reads Dependabot's metadata.
+# left for a human. The job never checks out or runs code from the PR; it only
+# reads Dependabot's metadata.
+#
+# Trigger: `pull_request`, not `pull_request_target`. GitHub now blocks
+# `pull_request_target` on public repositories unless an Actions policy allows it,
+# so every run since 2026-12-15 ended in `startup_failure`. For PRs opened by
+# Dependabot, `pull_request` runs get a GITHUB_TOKEN that honours the
+# `permissions:` block below, which is the pattern GitHub documents for this job.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
