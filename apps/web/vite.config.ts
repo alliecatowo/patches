@@ -99,6 +99,22 @@ export default defineConfig(() => {
       // ANALYZE builds land in a separate directory (not `dist`) so the report and its
       // rebuilt chunks can never end up in the artifact `wrangler pages deploy` publishes.
       outDir: process.env['ANALYZE'] === '1' ? 'dist-analyze' : 'dist',
+      // Keep independent, cacheable framework and protocol modules out of the
+      // entry chunk. Route modules still split at their dynamic imports.
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'react-runtime', test: /\/node_modules\/(react|react-dom|scheduler)\// },
+              {
+                name: 'rpc',
+                test: /\/node_modules\/(@bufbuild|@connectrpc)\/|\/packages\/proto\/dist\//,
+              },
+              { name: 'validation', test: /\/node_modules\/zod\// },
+            ],
+          },
+        },
+      },
       sourcemap: true,
     },
   };
