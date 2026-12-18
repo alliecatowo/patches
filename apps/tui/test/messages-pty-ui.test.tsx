@@ -83,6 +83,7 @@ function createSyntheticSender(): SyntheticE2eeSender {
     renewCertificate: () => Promise.resolve({ status: 'not-due' }),
     send,
     pollMailbox,
+    pollBackground: () => Promise.resolve({ committedConversationIds: [] }),
     resetSession: () => Promise.resolve(0),
     peerResetPending: () => Promise.resolve(false),
     acceptPeerIdentityReset: () => Promise.resolve(),

@@ -166,6 +166,22 @@ export interface RotateRootOutcome {
   readonly deviceId?: string;
 }
 
+export interface BackgroundPollOptions {
+  /** Returns the conversation id currently open and being read live, if any. */
+  readonly activeConversation?: (() => string | undefined) | undefined;
+  /** Optional predicate when multiple DM surfaces (e.g. main screen + drawer) can be open. */
+  readonly isConversationActive?: ((conversationId: string) => boolean) | undefined;
+  /** Returns true once this background poll's session/effect has been cancelled or switched. */
+  readonly stopped: () => boolean;
+  /** Invoked strictly after a fresh peer chat message durably commits unread in the vault. */
+  readonly onCommitted?: ((conversationId: string) => void) | undefined;
+}
+
+export interface BackgroundPollResult {
+  readonly committedConversationIds: readonly string[];
+  readonly error?: string | undefined;
+}
+
 export interface VaultE2eeSender {
   /** The sticky fault from opening, if any — rendered as an explicit
    * inaccessible-history banner until the viewer explicitly wipes and resets. */
@@ -209,6 +225,12 @@ export interface VaultE2eeSender {
     conversationId?: string,
     opts?: { readonly reading?: boolean },
   ): Promise<E2eeSessionRuntimePollResult>;
+  /**
+   * Drains non-active conversations in background (`reading: false`) mode (issue #403),
+   * serialized through this sender's exclusive queue. Exits immediately as a no-op if
+   * `opts.stopped()` is already true or if no enrolled identity is bound.
+   */
+  pollBackground(opts: BackgroundPollOptions): Promise<BackgroundPollResult>;
   /**
    * "Reset secure session" (audit P2-H1): drops this device's sessions for the conversation
    * so the next send runs a fresh handshake that the peer adopts. History is untouched.
@@ -597,6 +619,40 @@ export function createVaultE2eeSender(options: CreateVaultE2eeSenderOptions): Va
         // drain — an account-wide drain has no single conversation to attribute them to.
         if (own.length === 0 && drained.length === 0) return result;
         return { ...result, rows: mergeOwnMessages(own, drained) };
+      });
+    },
+    pollBackground(opts: BackgroundPollOptions): Promise<BackgroundPollResult> {
+      return exclusive(async () => {
+        if (opts.stopped() || binding === undefined) {
+          return { committedConversationIds: [] };
+        }
+        let active: E2eeSessionRuntime;
+        try {
+          active = await ensureRuntime();
+        } catch (error) {
+          noteFault(error);
+          if (opts.stopped()) return { committedConversationIds: [] };
+          throw error;
+        }
+        if (opts.stopped()) {
+          return { committedConversationIds: [] };
+        }
+        const committed = new Set<string>();
+        const result = await active.pollMailbox({
+          countUnread: true,
+          skip: (conversationId) =>
+            conversationId === opts.activeConversation?.() ||
+            opts.isConversationActive?.(conversationId) === true,
+          stopped: opts.stopped,
+          onCommitted: (conversationId) => {
+            committed.add(conversationId);
+            opts.onCommitted?.(conversationId);
+          },
+        });
+        return {
+          committedConversationIds: [...committed],
+          ...(result.error === undefined ? {} : { error: result.error }),
+        };
       });
     },
     conversationUnread(conversationId: string): Promise<number | undefined> {

@@ -1333,3 +1333,153 @@ describe('vault-backed sender — concurrent DM open, poll, clear-unread, and se
     ]);
   });
 });
+
+describe('vault-backed sender — pollBackground active-thread exclusion, cancellation, and durability (#403)', () => {
+  it('excludes the active conversation while durably draining inactive threads across restart with zero duplicate on replay', async () => {
+    const node = createFakeE2eeNode();
+    const alice = 'alice-bg-send';
+    const bob = 'bob-bg-send';
+    const convActive = 'conv-bg-active';
+    const convInactive = 'conv-bg-inactive';
+    const aliceIdentity = await enrolledIdentity(node, alice);
+    const bobIdentity = await enrolledIdentity(node, bob);
+
+    const aliceVault = new TypedRatchetVault(new MemoryVaultStore());
+    const aliceSender = createVaultE2eeSender({
+      account: TEST_ACCOUNT,
+      allowInsecureKeyFile: false,
+      vault: aliceVault,
+      nowMs: now,
+      enrolled: {
+        identity: aliceIdentity,
+        transports: transportsFor(node, aliceIdentity, [alice, bob]),
+      },
+    });
+    await aliceSender.send(convActive, 'live active text');
+    await aliceSender.send(convInactive, 'away background text');
+    aliceSender.close();
+    aliceVault.close();
+
+    const inactiveSnapshot = (node.mailboxesByDevice.get(bobIdentity.deviceId) ?? []).filter(
+      (env) => env.conversationId === convInactive,
+    );
+    expect(inactiveSnapshot).toHaveLength(1);
+
+    const bobFs = new MemoryVaultFs();
+    const bobKeyring = fakeKeyring();
+    const openBobVault = durableVault(bobFs, bobKeyring);
+    const spied = spiedTransportsFor(node, bobIdentity, [alice, bob]);
+    const openBob = () => {
+      const vault = openBobVault();
+      const sender = createVaultE2eeSender({
+        account: TEST_ACCOUNT,
+        allowInsecureKeyFile: false,
+        vault,
+        nowMs: now,
+        enrolled: { identity: bobIdentity, transports: spied.transports },
+      });
+      return { vault, sender };
+    };
+
+    const first = openBob();
+    const notified: string[] = [];
+    const bgRes = await first.sender.pollBackground({
+      activeConversation: () => convActive,
+      stopped: () => false,
+      onCommitted: (cid) => notified.push(cid),
+    });
+    expect(bgRes).toEqual({ committedConversationIds: [convInactive] });
+    expect(notified).toEqual([convInactive]);
+    expect(spied.ackedIds).toEqual([inactiveSnapshot[0]?.envelopeId]);
+
+    // Foreground open thread drains convActive in reading mode: zero unread bump.
+    const fgRes = await first.sender.pollMailbox(convActive, { reading: true });
+    expect(fgRes.error).toBeUndefined();
+    expect(fgRes.rows).toEqual([
+      expect.objectContaining({ kind: 'message', body: 'live active text' }),
+    ]);
+    expect(await first.sender.conversationUnread(convActive)).toBeUndefined();
+    expect(await first.sender.conversationUnread(convInactive)).toBe(1);
+    first.sender.close();
+    first.vault.close();
+
+    // Reopen fresh vault against the same bytes: durable unread === 1 survives restart.
+    const reopened = openBob();
+    expect(await reopened.sender.conversationUnread(convInactive)).toBe(1);
+    await reopened.sender.clearConversationUnread(convInactive);
+    const openedInactive = await reopened.sender.pollMailbox(convInactive, { reading: true });
+    expect(openedInactive.rows).toEqual([
+      expect.objectContaining({ kind: 'message', body: 'away background text' }),
+    ]);
+    expect(await reopened.sender.conversationUnread(convInactive)).toBe(0);
+
+    // Lost-ACK replay of inactive envelope must not duplicate or bump unread or fire onCommitted.
+    node.mailboxesByDevice.set(bobIdentity.deviceId, [...inactiveSnapshot]);
+    const replayNotified: string[] = [];
+    const replayRes = await reopened.sender.pollBackground({
+      activeConversation: () => undefined,
+      stopped: () => false,
+      onCommitted: (cid) => replayNotified.push(cid),
+    });
+    expect(replayRes).toEqual({ committedConversationIds: [] });
+    expect(replayNotified).toEqual([]);
+    expect(await reopened.sender.conversationUnread(convInactive)).toBe(0);
+    expect(await loadInboundMessages(reopened.vault, convInactive)).toHaveLength(1);
+    reopened.sender.close();
+    reopened.vault.close();
+  });
+
+  it('exits pollBackground immediately as a no-op without touching disk or network when stopped()', async () => {
+    const node = createFakeE2eeNode();
+    const alice = 'alice-bg-noop';
+    const bob = 'bob-bg-noop';
+    const aliceIdentity = await enrolledIdentity(node, alice);
+    const bobIdentity = await enrolledIdentity(node, bob);
+
+    let openedDisk = false;
+    let listedNetwork = false;
+    const baseStore = new MemoryVaultStore();
+    const spyVault = new TypedRatchetVault({
+      ...baseStore,
+      open: () => {
+        openedDisk = true;
+        return baseStore.open();
+      },
+      listSessions: () => baseStore.listSessions(),
+      getRecord: (id) => baseStore.getRecord(id),
+      stageRecord: (id, next) => baseStore.stageRecord(id, next),
+      confirmRecord: (id, succ) => baseStore.confirmRecord(id, succ),
+      updateRecord: (id, next, assoc) => baseStore.updateRecord(id, next, assoc),
+      deleteRecord: (id) => baseStore.deleteRecord(id),
+      wipe: () => baseStore.wipe(),
+      close: () => baseStore.close(),
+    });
+    const baseTransports = transportsFor(node, bobIdentity, [alice, bob]);
+    const sender = createVaultE2eeSender({
+      account: TEST_ACCOUNT,
+      allowInsecureKeyFile: false,
+      vault: spyVault,
+      nowMs: now,
+      enrolled: {
+        identity: bobIdentity,
+        transports: {
+          ...baseTransports,
+          listMailboxPage: (cursor, cid) => {
+            listedNetwork = true;
+            return baseTransports.listMailboxPage(cursor, cid);
+          },
+        },
+      },
+    });
+    void aliceIdentity;
+
+    const res = await sender.pollBackground({
+      activeConversation: () => undefined,
+      stopped: () => true,
+    });
+    expect(res).toEqual({ committedConversationIds: [] });
+    expect(openedDisk).toBe(false);
+    expect(listedNetwork).toBe(false);
+    sender.close();
+  });
+});

@@ -22,6 +22,13 @@ export const TUI_CONVERSATION_LIST_POLL_MS = 60_000;
 /** In-thread end-to-end mailbox drain while a thread is open (ADR 0032 §1: within ~5s). */
 export const TUI_THREAD_MAIL_POLL_MS = 5_000;
 
+/**
+ * Background account-wide end-to-end mailbox drain while signed in with an enrolled device
+ * (issue #403): drains non-active conversations in non-reading mode so durable local unread
+ * stays accurate even while away from the Messages screen.
+ */
+export const TUI_BACKGROUND_MAIL_POLL_MS = 15_000;
+
 /** Peer identity/roster re-check while an end-to-end thread is open (ADR 0032's fact 5). */
 export const TUI_THREAD_SECURITY_POLL_MS = 30_000;
 
