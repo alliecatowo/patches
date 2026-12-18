@@ -158,7 +158,9 @@ minimumReleaseAgeExclude:
 overrides:
   'brace-expansion@<1.1.21': ^1.1.21 # minimatch@3 (eslint tooling)
   'fast-uri@<3.1.7': ^3.1.7 # ajv@8
-  'vite@<6.4.3': ^6.4.3 # vitepress@1 (docs site build only)
+  'cross-spawn@>=7.0.0 <7.1.0': ^7.1.0
+  'shell-quote@>=1.0.0 <1.11.0': ^1.11.0
+  'vitepress@1>vite': ^6.4.6 # vitepress@1 (docs site build only)
   'qs@<6.16.0': ^6.16.0 # express/body-parser (Dependabot alerts 7, 8)
   'esbuild@0.28.1': 0.28.2 # Dependabot alert 4
   'esbuild@0.27.7': 0.28.2 # tsup@8 (Dependabot alert 4; dev server file-read, fixed in 0.28.1)
