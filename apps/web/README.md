@@ -120,6 +120,7 @@ dialog. All are ignored while typing in a form field. Every own-post action (edi
 unpin, edit history) lives as a text button in `PostCard`'s action row rather than a shortcut,
 since it only applies to a subset of posts. Clicking a post card body or reply button opens its
 thread (`/p/:id`), which includes an inline reply composer.
+While a native select has focus, letter keys stay with the select for option search.
 
 ## Known gaps / follow-ups
 
