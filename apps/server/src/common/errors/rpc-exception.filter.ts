@@ -99,12 +99,12 @@ export class RpcExceptionsFilter implements RpcExceptionFilter<unknown> {
       // return type, never subscribed to for anything meaningful on this branch.
       return EMPTY;
     }
-    return throwError(() => this.toGrpcError(exception));
+    // Nest can subscribe after the interceptor has left its async context.
+    const requestId = getRequestContext()?.requestId;
+    return throwError(() => this.toGrpcError(exception, requestId));
   }
 
-  private toGrpcError(exception: unknown): GrpcServerError {
-    const requestId = getRequestContext()?.requestId;
-
+  private toGrpcError(exception: unknown, requestId: string | undefined): GrpcServerError {
     if (isAppError(exception)) {
       // Expected, handled failures: log at warn without a stack. `exception.context` is nested
       // under its own key rather than spread into the line — spreading it would let an
