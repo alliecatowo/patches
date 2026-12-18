@@ -153,6 +153,20 @@ string` (quoted, e.g. `"6ce59ad23cb43af476f04875925e42a6"` — includes the surr
 quotes, matching S3's normal ETag format; strip/keep quotes deliberately when comparing against
 a client-computed MD5/checksum).
 
+## 7. Checksums on bodyless PUTs (#693)
+
+With `@aws-sdk/client-s3` 3.1145.0, signing a nonzero `ContentLength` without
+a `Body` adds `x-amz-checksum-crc32=AAAAAA==` to the URL by default. This is the
+CRC32 of empty input. In a local SeaweedFS test, a nonempty upload with the exact
+signed type and length returned HTTP 400 `BadDigest`.
+
+Use [request checksum calculation](https://docs.aws.amazon.com/sdkref/latest/guide/feature-dataintegrity.html)
+set to `WHEN_REQUIRED` only on the client used to presign these PUTs. The signer
+knows the expected length and content type and still signs both. The browser
+provides the bytes later. The worker verifies the declared SHA-256 against the
+stored original. The client that transfers derivative bytes and reads objects
+keeps the SDK’s default checksum behavior.
+
 ## Sources
 
 - `aws/aws-sdk-js-v3`, `packages/s3-request-presigner/README.md` (raw, fetched 2026-08-18):
