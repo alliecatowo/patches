@@ -97,11 +97,17 @@ export function ViewsBar({
           return;
         }
         if (key.leftArrow || key.rightArrow) {
-          if (draft.step !== 'field' || !requiresField(KINDS[draft.kindIndex] ?? 'tag')) {
-            const delta = key.leftArrow ? -1 : 1;
-            const nextIndex = (draft.kindIndex + delta + KINDS.length) % KINDS.length;
-            setDraft({ ...draft, kindIndex: nextIndex });
-          }
+          const delta = key.leftArrow ? -1 : 1;
+          const nextIndex = (draft.kindIndex + delta + KINDS.length) % KINDS.length;
+          const nextKind = KINDS[nextIndex] ?? 'tag';
+          // Reset the kind-specific field so text typed for one kind is never reused for
+          // another; kinds without a field go straight to the name step.
+          setDraft({
+            ...draft,
+            kindIndex: nextIndex,
+            step: requiresField(nextKind) ? 'field' : 'name',
+            field: '',
+          });
           return;
         }
         if (key.return) {
