@@ -93,6 +93,7 @@ export function ImageUploadField({
         }}
         onKeyDown={(event) => {
           if (status !== 'uploading' && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
             inputRef.current?.click();
           }
         }}
@@ -121,9 +122,9 @@ export function ImageUploadField({
         className={styles['hiddenInput']}
         type="file"
         accept="image/jpeg,image/png,image/webp"
-        // The PWA camera capture attribute: only meaningful on avatar/banner-style
-        // single-image pickers on mobile, harmless (ignored) on desktop.
-        capture="environment"
+        // Omit capture so mobile browsers can offer existing photos and files (#423).
+        disabled={status === 'uploading'}
+        tabIndex={-1}
         onChange={(event) => {
           handleFile(event.target.files?.[0]);
           event.target.value = '';

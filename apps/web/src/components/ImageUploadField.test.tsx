@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mockCropImageToAspect = vi.fn();
@@ -15,6 +15,36 @@ describe('ImageUploadField', () => {
     mockCropImageToAspect.mockReset();
     mockUploadMedia.mockReset();
   });
+
+  it.each([
+    ['avatar', 'Avatar', 1],
+    ['banner', 'Banner', 3],
+  ] as const)(
+    'opens the normal %s file picker without requesting a camera (#423)',
+    (shape, label, aspect) => {
+      render(
+        <ImageUploadField
+          aspect={aspect}
+          shape={shape}
+          label={label}
+          currentMediaId=""
+          onChange={vi.fn()}
+        />,
+      );
+
+      const input: HTMLInputElement = screen.getByLabelText(label, { selector: 'input' });
+      expect(input).toHaveAttribute('type', 'file');
+      expect(input).not.toHaveAttribute('capture');
+      expect(input.accept.split(',')).toEqual(['image/jpeg', 'image/png', 'image/webp']);
+
+      const picker = vi.spyOn(input, 'click');
+      const target = screen.getByRole('button', { name: `Upload or drag ${shape}` });
+      fireEvent.click(target);
+      fireEvent.keyDown(target, { key: 'Enter' });
+      fireEvent.keyDown(target, { key: ' ' });
+      expect(picker).toHaveBeenCalledTimes(3);
+    },
+  );
 
   it('crops, uploads, and reports the resulting media id (#324)', async () => {
     const cropped = new File(['cropped'], 'photo.png', { type: 'image/png' });
@@ -100,6 +130,7 @@ describe('ImageUploadField', () => {
     expect(progressbar).toHaveAttribute('aria-valuemin', '0');
     expect(progressbar).toHaveAttribute('aria-valuemax', '100');
     expect(dropzone).toHaveAttribute('aria-disabled', 'true');
+    expect(input).toBeDisabled();
   });
 
   it('shows a remove button once a media id is set, and clears it on click', async () => {

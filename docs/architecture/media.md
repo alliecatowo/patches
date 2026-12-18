@@ -67,6 +67,13 @@ the server the upload finished; the server does not poll R2 speculatively.
 `GetMediaDownload` (§54) returns: authorized short-lived download URL, dimensions,
 MIME type, thumbnail URL if useful.
 
+On the web, **Edit profile** opens the device’s standard image picker for both the
+avatar and banner. It accepts JPEG, PNG and WebP files up to 10 MiB. The browser
+can also offer a camera. Requesting [camera capture](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Attributes/capture)
+on the file input can hide existing files on mobile (#423). After selection, the
+browser crops the image to 1:1 or 3:1 respectively and uploads the PNG directly
+to storage. **Save** applies the uploaded media IDs to the profile.
+
 ## 3. Presigned URL rules (§30)
 
 Presigned URLs (via `@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner` against
