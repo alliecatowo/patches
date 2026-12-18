@@ -2,6 +2,10 @@ import { expect, test, type Browser, type Page, type TestInfo } from '@playwrigh
 
 import { assertManagedWebBase } from './safety.js';
 
+const markReadRpc = '**/api/patches.v1.DirectMessageService/MarkConversationRead';
+const getConversationRpc = '**/api/patches.v1.DirectMessageService/GetConversation';
+const listConversationsRpc = '**/api/patches.v1.DirectMessageService/ListConversations';
+
 function uniqueSuffix(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -41,9 +45,9 @@ async function registerAndEnroll(browser: Browser, label: string): Promise<LabAc
   await page.goto('/messages');
   await expect(page.getByRole('heading', { name: 'Messages' })).toBeVisible();
   await page.getByRole('button', { name: 'Enroll this browser as a messaging device' }).click();
-  await expect(
-    page.getByRole('note').filter({ hasText: 'This browser holds its own device keys.' }),
-  ).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('button', { name: 'New direct message' })).toBeVisible({
+    timeout: 15_000,
+  });
 
   return { page, handle, close: () => context.close() };
 }
@@ -71,14 +75,12 @@ async function followEachOther(a: LabAccount, b: LabAccount): Promise<void> {
  * button opens the real compose flow, the first message lands, the recipient polls it up, and
  * a reply travels back.
  */
-test('two enrolled accounts exchange a first message in both directions', async ({
+test('two enrolled accounts exchange messages and keep read state across a failed sync', async ({
   browser,
   baseURL,
-}: {
-  browser: Browser;
-  baseURL: string | undefined;
 }, testInfo) => {
   assertManagedWebBase(baseURL);
+  test.setTimeout(90_000);
 
   const alice = await registerAndEnroll(browser, 'a');
   const bob = await registerAndEnroll(browser, 'b');
@@ -110,17 +112,69 @@ test('two enrolled accounts exchange a first message in both directions', async 
   // --- Bob polls it up and replies. ---
   await bob.page.goto('/messages');
   const conversationRow = bob.page.getByRole('link', { name: new RegExp(`@${alice.handle}`) });
+  const badge = conversationRow.getByRole('status', { name: /^\d+ unread$/ });
+  const divider = bob.page.getByRole('separator', { name: 'Unread messages' });
   await expect(conversationRow).toBeVisible({ timeout: 60_000 });
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveAccessibleName('1 unread');
+
+  // Interrupt only the read-state update. The lab still serves the actual conversation, including
+  // its stale unread count, and the mailbox still delivers the real encrypted envelope.
+  await bob.page.route(markReadRpc, (route) => route.abort('connectionreset'));
+  const failedMarkRead = bob.page.waitForEvent('requestfailed', {
+    predicate: (request) =>
+      request.url().endsWith('/patches.v1.DirectMessageService/MarkConversationRead'),
+    timeout: 15_000,
+  });
   await conversationRow.click();
+  await failedMarkRead;
   await expect(bob.page.getByText(firstMessage)).toBeVisible({ timeout: 60_000 });
   await saveJourneyScreenshot(bob.page, testInfo, 'b-received');
 
+  // Load the list in a fresh document. Its only reason to hide the server's badge is the
+  // persisted zero in this browser's vault.
+  const [staleList] = await Promise.all([
+    bob.page.waitForResponse(listConversationsRpc, { timeout: 15_000 }),
+    bob.page.goto('/messages'),
+  ]);
+  expect(staleList.ok()).toBe(true);
+  expect(await staleList.json()).toMatchObject({ conversations: [{ unreadCount: 1 }] });
+  await expect(conversationRow).toBeVisible();
+  await expect(badge).toHaveCount(0);
+  await conversationRow.click();
+  await expect(bob.page).toHaveURL(/\/messages\/[0-9a-f-]{36}$/);
+  await expect(bob.page.getByText(firstMessage)).toBeVisible();
+
   // Issue #352: the received half used to be in-memory only (the mailbox acknowledges each
   // drain), so a reload emptied Bob's thread of the message Alice sent. It now comes back out
-  // of this browser's vault, exactly like the sender's half does (#332).
-  await bob.page.reload();
+  // of this browser's vault, along with its locally read state (#404).
+  const [staleThread] = await Promise.all([
+    bob.page.waitForResponse(getConversationRpc, { timeout: 15_000 }),
+    bob.page.reload(),
+  ]);
+  expect(staleThread.ok()).toBe(true);
+  expect(await staleThread.json()).toMatchObject({ conversation: { unreadCount: 1 } });
   await expect(bob.page.getByText(firstMessage)).toBeVisible({ timeout: 30_000 });
+  await expect(divider).toHaveCount(0);
   await saveJourneyScreenshot(bob.page, testInfo, 'b-received-after-reload');
+
+  // Restore the request path and reopen the conversation. The real node now catches up.
+  await bob.page.unroute(markReadRpc);
+  await bob.page.goto('/messages');
+  const [markRead] = await Promise.all([
+    bob.page.waitForResponse(markReadRpc, { timeout: 15_000 }),
+    conversationRow.click(),
+  ]);
+  expect(markRead.ok()).toBe(true);
+  const [syncedList] = await Promise.all([
+    bob.page.waitForResponse(listConversationsRpc, { timeout: 15_000 }),
+    bob.page.goto('/messages'),
+  ]);
+  expect(syncedList.ok()).toBe(true);
+  const list = (await syncedList.json()) as { conversations: { unreadCount?: number }[] };
+  expect(list.conversations).toHaveLength(1);
+  expect(list.conversations[0]?.unreadCount ?? 0).toBe(0);
+  await conversationRow.click();
 
   const reply = 'reply from the other browser';
   await bob.page.getByRole('textbox', { name: 'Message body' }).fill(reply);
@@ -168,7 +222,7 @@ test('a recipient who is not a mutual follow is explained, not silently refused'
   await expect(alice.page.getByText(`@${stranger.handle} has to follow you back`)).toBeVisible({
     timeout: 15_000,
   });
-  await alice.page.getByRole('textbox', { name: 'Message body' }).fill('should not be sendable');
+  await expect(alice.page.getByRole('textbox', { name: 'Message body' })).toBeDisabled();
   await expect(alice.page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
   await saveJourneyScreenshot(alice.page, testInfo, 'x-not-mutual');
 
