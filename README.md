@@ -7,6 +7,7 @@ gives you your social world, the client decides how to arrange it.
 [![CI](https://img.shields.io/github/actions/workflow/status/alliecatowo/patches/ci.yml?branch=main&label=CI)](https://github.com/alliecatowo/patches/actions/workflows/ci.yml)
 [![Deploy](https://img.shields.io/github/actions/workflow/status/alliecatowo/patches/deploy.yml?branch=main&label=deploy)](https://github.com/alliecatowo/patches/actions/workflows/deploy.yml)
 [![Web](https://img.shields.io/github/actions/workflow/status/alliecatowo/patches/web.yml?branch=main&label=web)](https://github.com/alliecatowo/patches/actions/workflows/web.yml)
+[![Release](https://img.shields.io/github/v/release/alliecatowo/patches?include_prereleases&sort=semver&label=release)](https://github.com/alliecatowo/patches/releases)
 [![License](https://img.shields.io/github/license/alliecatowo/patches)](LICENSE)
 [![Node](https://img.shields.io/badge/node-24.19.0-339933?logo=node.js&logoColor=white)](mise.toml)
 [![pnpm](https://img.shields.io/badge/pnpm-11.22.0-F69220?logo=pnpm&logoColor=white)](mise.toml)
