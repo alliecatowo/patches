@@ -1,3 +1,4 @@
+import { Code, ConnectError } from '@connectrpc/connect';
 import type { PatchesApi } from '@patches/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -51,12 +52,47 @@ function renderCompose(initialEntry = '/compose'): ReturnType<typeof render> {
       <MemoryRouter initialEntries={[initialEntry]}>
         <Routes>
           <Route path="/compose" element={<ComposeRoute />} />
+          <Route path="/p/:id" element={<p>Opened post</p>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>
   );
   return render(tree);
 }
+
+interface FakeCreatePostServer {
+  handler: (...args: unknown[]) => Promise<{ post?: { id: string } }>;
+  /** Posts the fake server has committed, keyed by `clientRequestId`. */
+  committed: Map<string, { id: string; body: string }>;
+  /** `clientRequestId` of every call, in order. */
+  keys: string[];
+}
+
+/** Fake `CreatePost` honouring the server's `(author, clientRequestId)` idempotency (spec
+ * §45, `post.service.ts`): a repeated key returns the original post. The first
+ * `lostResponses` calls commit the post but their response is lost (#718). */
+function fakeCreatePostServer(lostResponses: number): FakeCreatePostServer {
+  const committed = new Map<string, { id: string; body: string }>();
+  const keys: string[] = [];
+  let toLose = lostResponses;
+  const handler = (...args: unknown[]): Promise<{ post?: { id: string } }> => {
+    const request = args[0] as { clientRequestId: string; body: string };
+    keys.push(request.clientRequestId);
+    let post = committed.get(request.clientRequestId);
+    if (post === undefined) {
+      post = { id: `post-${String(committed.size + 1)}`, body: request.body };
+      committed.set(request.clientRequestId, post);
+    }
+    if (toLose > 0) {
+      toLose -= 1;
+      return Promise.reject(new ConnectError('response lost', Code.Unavailable));
+    }
+    return Promise.resolve({ post: { id: post.id } });
+  };
+  return { handler, committed, keys };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 describe('ComposeRoute', () => {
   beforeAll(() => {
@@ -231,6 +267,59 @@ describe('ComposeRoute', () => {
     expect(capturedSignal?.aborted).toBe(true);
     await waitFor(() => expect(view.container.querySelector('img')).toBeNull());
     expect(screen.queryByText(/Failed|HTTP|aborted/i)).not.toBeInTheDocument();
+  });
+
+  it('reuses the clientRequestId when retrying after a lost response, creating exactly one post (#718)', async () => {
+    const server = fakeCreatePostServer(1);
+    mockCreatePost.mockImplementation(server.handler);
+    renderCompose();
+
+    fireEvent.change(screen.getByPlaceholderText("What's on your mind?"), {
+      target: { value: 'Hello once' },
+    });
+    const postBtn = screen.getByRole('button', { name: 'Post' });
+    fireEvent.click(postBtn);
+
+    // The server committed the post but the reply never arrived: the viewer sees an error.
+    await screen.findByRole('alert');
+    expect(server.committed.size).toBe(1);
+    await waitFor(() => expect(postBtn).toBeEnabled());
+
+    fireEvent.click(postBtn);
+    expect(await screen.findByText('Opened post')).toBeInTheDocument();
+
+    expect(mockCreatePost).toHaveBeenCalledTimes(2);
+    expect(server.keys).toHaveLength(2);
+    expect(server.keys[0]).toMatch(UUID);
+    expect(server.keys[1]).toBe(server.keys[0]);
+    expect(server.committed.size).toBe(1);
+  });
+
+  it('allocates a new clientRequestId when the draft changes before resubmitting (#718)', async () => {
+    const server = fakeCreatePostServer(1);
+    mockCreatePost.mockImplementation(server.handler);
+    renderCompose();
+
+    const textarea = screen.getByPlaceholderText("What's on your mind?");
+    fireEvent.change(textarea, { target: { value: 'First draft' } });
+    const postBtn = screen.getByRole('button', { name: 'Post' });
+    fireEvent.click(postBtn);
+    await screen.findByRole('alert');
+    await waitFor(() => expect(postBtn).toBeEnabled());
+
+    // A distinct submission must not reuse the key, or the server would hand back the
+    // earlier post and silently drop the edit.
+    fireEvent.change(textarea, { target: { value: 'Edited draft' } });
+    fireEvent.click(postBtn);
+    expect(await screen.findByText('Opened post')).toBeInTheDocument();
+
+    expect(server.keys).toHaveLength(2);
+    expect(server.keys[1]).toMatch(UUID);
+    expect(server.keys[1]).not.toBe(server.keys[0]);
+    expect([...server.committed.values()].map((p) => p.body)).toEqual([
+      'First draft',
+      'Edited draft',
+    ]);
   });
 
   it('aborts any still-uploading attachment on unmount (B-172)', async () => {

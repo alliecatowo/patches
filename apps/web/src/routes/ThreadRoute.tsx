@@ -13,6 +13,7 @@ import { PostCard } from '../components/PostCard.js';
 import { useErrorToast } from '../hooks/useErrorToast.js';
 import { useSession } from '../hooks/useSession.js';
 import { uploadMedia, type MediaUploadHandle } from '../lib/mediaUpload.js';
+import { useRetryRequestKey } from '../lib/retryRequestKey.js';
 import styles from './ThreadRoute.module.css';
 
 function isNotFound(error: unknown): boolean {
@@ -156,11 +157,11 @@ export function ThreadRoute(): JSX.Element {
     });
   };
 
+  const requestKey = useRetryRequestKey();
   const replyMutation = useMutation({
     mutationFn: async () => {
       const mediaIds = uploads.filter((u) => u.status === 'ready').map((u) => u.mediaId);
-      return await api.posts.createPost({
-        clientRequestId: crypto.randomUUID(),
+      const request = {
         body: replyBody.trim(),
         linkUrl: '',
         visibility: PostVisibility.PUBLIC,
@@ -170,9 +171,14 @@ export function ThreadRoute(): JSX.Element {
         quotedPostId: '',
         communityId: '',
         quotePolicy: QuotePolicy.ANYONE,
-      });
+      };
+      // #718: an unchanged retry (e.g. after a lost response) reuses the key so the
+      // server's idempotency returns the already-created reply instead of a duplicate.
+      const clientRequestId = requestKey.keyFor(JSON.stringify(request));
+      return await api.posts.createPost({ clientRequestId, ...request });
     },
     onSuccess: async () => {
+      requestKey.release();
       setReplyBody('');
       setUploads([]);
       setReplyTarget(undefined);
