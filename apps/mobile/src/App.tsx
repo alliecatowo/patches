@@ -1,8 +1,9 @@
 import type { Post } from '@patches/proto/es';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useReducer, useRef, useState, type JSX } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   SafeAreaView,
   StyleSheet,
   Text,
@@ -11,6 +12,7 @@ import {
 } from 'react-native';
 
 import { restoreSession, signOut } from './api/session.js';
+import { requestLeave } from './compose/leave.js';
 import { composeTargetKey } from './compose/draft.js';
 import { ComposeScreen, type ComposeTarget } from './screens/ComposeScreen.js';
 import { HomeScreen } from './screens/HomeScreen.js';
@@ -19,9 +21,14 @@ import { NotificationsScreen } from './screens/NotificationsScreen.js';
 import { PageScreen } from './screens/PageScreen.js';
 import { RegisterScreen } from './screens/RegisterScreen.js';
 import { useSession } from './hooks/useSession.js';
+import {
+  initialSessionNavigation,
+  isCurrentSessionActor,
+  sessionNavigationReducer,
+  type SessionNavigationAction,
+} from './navigation/sessionNavigation.js';
 import { normalizeHandle } from './pages/document.js';
 
-type Tab = 'home' | 'compose' | 'notifications';
 type AuthView = 'login' | 'register';
 
 /**
@@ -32,20 +39,78 @@ type AuthView = 'login' | 'register';
 export default function App(): JSX.Element {
   const actor = useSession();
   const [booting, setBooting] = useState(true);
-  const [tab, setTab] = useState<Tab>('home');
+  const actorId = actor?.id ?? null;
+  const currentActorId = useRef(actorId);
+  currentActorId.current = actorId;
+  const [storedNavigation, dispatchNavigation] = useReducer(
+    sessionNavigationReducer,
+    actorId,
+    initialSessionNavigation,
+  );
+  // Render the fresh account state on the first render after identity changes; the effect
+  // below also commits it so subsequent navigation actions start from the right session.
+  const navigation =
+    storedNavigation.actorId === actorId ? storedNavigation : initialSessionNavigation(actorId);
   const [authView, setAuthView] = useState<AuthView>('login');
-  const [composeTarget, setComposeTarget] = useState<ComposeTarget>({ kind: 'post' });
-  /** The handle whose Patches Page is open, or `null` for the normal tab shell — the
-   * Pages viewer (B-082) replaces the content + tab bar until Back. */
-  const [pageHandle, setPageHandle] = useState<string | null>(null);
 
-  const openCompose = (nextTarget: ComposeTarget): void => {
-    setComposeTarget(nextTarget);
-    setTab('compose');
+  useEffect(() => {
+    dispatchNavigation({ type: 'sessionChanged', actorId });
+  }, [actorId]);
+
+  const dispatchForActor = (
+    action: Exclude<SessionNavigationAction, { type: 'sessionChanged' }>,
+  ): void => {
+    if (isCurrentSessionActor(action.actorId, currentActorId.current)) {
+      dispatchNavigation(action);
+    }
+  };
+
+  const leaveGuard = useRef<object | null>(null);
+  const leaveComposer = (leave: () => void, signingOut = false): void => {
+    requestLeave(
+      leaveGuard,
+      (discard) => {
+        Alert.alert(
+          signingOut ? 'Discard draft and sign out?' : 'Discard draft?',
+          'Your unsaved changes will be lost.',
+          [
+            { text: 'Keep editing', style: 'cancel' },
+            {
+              text: signingOut ? 'Discard and sign out' : 'Discard',
+              style: 'destructive',
+              onPress: discard,
+            },
+          ],
+        );
+      },
+      leave,
+    );
+  };
+
+  const openCompose = (target: ComposeTarget): void => {
+    if (actorId !== null) dispatchForActor({ type: 'openCompose', actorId, target });
   };
 
   const openPage = (handle: string): void => {
-    setPageHandle(normalizeHandle(handle));
+    if (actorId !== null) {
+      dispatchForActor({ type: 'openPage', actorId, handle: normalizeHandle(handle) });
+    }
+  };
+
+  const handleSignOut = (): void => {
+    void signOut().then((result) => {
+      if (!result.localCleared) {
+        Alert.alert(
+          'Could not clear saved sign-in',
+          'You were signed out of this screen, but secure storage could not be cleared. Restart the app and try again.',
+        );
+      } else if (!result.serverRevoked) {
+        Alert.alert(
+          'Signed out on this device',
+          'The server could not revoke this session. It remains valid until it expires.',
+        );
+      }
+    });
   };
 
   const [unreachable, setUnreachable] = useState(false);
@@ -102,23 +167,26 @@ export default function App(): JSX.Element {
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.topHandleButton}
-          onPress={() => openPage(actor.handle)}
+          onPress={() => leaveComposer(() => openPage(actor.handle))}
           hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
         >
           <Text style={styles.handle} numberOfLines={1}>
             @{actor.handle}
           </Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => void signOut()}>
+        <TouchableOpacity onPress={() => leaveComposer(handleSignOut, true)}>
           <Text style={styles.signOut}>Sign out</Text>
         </TouchableOpacity>
       </View>
-      {pageHandle !== null ? (
-        <PageScreen handle={pageHandle} onBack={() => setPageHandle(null)} />
+      {navigation.pageHandle !== null ? (
+        <PageScreen
+          handle={navigation.pageHandle}
+          onBack={() => dispatchForActor({ type: 'closePage', actorId: actor.id })}
+        />
       ) : (
         <>
           <View style={styles.content}>
-            {tab === 'home' ? (
+            {navigation.tab === 'home' ? (
               <HomeScreen
                 viewerActorId={actor.id}
                 onReply={(post: Post) => openCompose({ kind: 'reply', replyTo: post })}
@@ -127,33 +195,49 @@ export default function App(): JSX.Element {
                 onOpenPage={openPage}
               />
             ) : null}
-            {tab === 'compose' ? (
+            {navigation.tab === 'compose' ? (
               <ComposeScreen
-                key={composeTargetKey(composeTarget)}
-                target={composeTarget}
+                leaveGuard={leaveGuard}
+                key={actor.id + ':' + composeTargetKey(navigation.composeTarget)}
+                target={navigation.composeTarget}
                 onCancel={() => {
-                  setComposeTarget({ kind: 'post' });
-                  setTab('home');
+                  leaveComposer(() =>
+                    dispatchForActor({ type: 'closeCompose', actorId: actor.id }),
+                  );
                 }}
                 onPosted={() => {
-                  setComposeTarget({ kind: 'post' });
-                  setTab('home');
+                  dispatchForActor({ type: 'closeCompose', actorId: actor.id });
                 }}
               />
             ) : null}
-            {tab === 'notifications' ? <NotificationsScreen /> : null}
+            {navigation.tab === 'notifications' ? <NotificationsScreen /> : null}
           </View>
           <View style={styles.tabBar}>
-            <TabButton label="Home" active={tab === 'home'} onPress={() => setTab('home')} />
+            <TabButton
+              label="Home"
+              active={navigation.tab === 'home'}
+              onPress={() =>
+                leaveComposer(() =>
+                  dispatchForActor({ type: 'setTab', actorId: actor.id, tab: 'home' }),
+                )
+              }
+            />
             <TabButton
               label="Post"
-              active={tab === 'compose'}
-              onPress={() => openCompose({ kind: 'post' })}
+              active={navigation.tab === 'compose'}
+              onPress={() => {
+                if (navigation.tab !== 'compose' || navigation.composeTarget.kind !== 'post')
+                  leaveComposer(() => openCompose({ kind: 'post' }));
+              }}
             />
             <TabButton
               label="Alerts"
-              active={tab === 'notifications'}
-              onPress={() => setTab('notifications')}
+              active={navigation.tab === 'notifications'}
+              onPress={() =>
+                leaveComposer(() =>
+                  dispatchForActor({ type: 'setTab', actorId: actor.id, tab: 'notifications' }),
+                )
+              }
             />
           </View>
         </>

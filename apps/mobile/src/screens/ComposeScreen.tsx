@@ -1,6 +1,6 @@
 import { describeError } from '@patches/client';
 import { MediaStatus, type Post } from '@patches/proto/es';
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useLayoutEffect, useState, type MutableRefObject, type JSX } from 'react';
 import {
   ActivityIndicator,
   ScrollView,
@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 
+import { hasUnsentChanges } from '../compose/leave.js';
 import { api } from '../api/client.js';
 import {
   addDraftMedia,
@@ -39,6 +40,7 @@ export type { ComposeTarget, ComposeDraftState };
 
 export interface ComposeScreenProps {
   target: ComposeTarget;
+  leaveGuard: MutableRefObject<object | null>;
   onPosted: (post: Post | undefined) => void;
   onCancel: () => void;
   /** Optional override / preloaded node limit or node info response. */
@@ -72,6 +74,7 @@ function titleFor(target: ComposeTarget): string {
  */
 export function ComposeScreen({
   target,
+  leaveGuard,
   onPosted,
   onCancel,
   maxPostChars,
@@ -113,6 +116,12 @@ export function ComposeScreen({
 
   const { draft, cwEnabled } = draftState;
   const uploading = attach.status === 'uploading';
+  useLayoutEffect(() => {
+    leaveGuard.current = uploading || pending || hasUnsentChanges(draftState) ? {} : null;
+    return () => {
+      leaveGuard.current = null;
+    };
+  }, [draftState, uploading, pending, leaveGuard]);
   const canSubmit = canSubmitCompose(draft, limit, uploading) && !pending;
 
   const onAttach = async (): Promise<void> => {

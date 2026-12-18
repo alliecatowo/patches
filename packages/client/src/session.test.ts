@@ -8,6 +8,7 @@ import {
   SessionManager,
   decodeJwtExpiry,
   type SessionRefreshedDetail,
+  type StoredSession,
 } from './session.js';
 
 function transportWithRefresh(
@@ -68,6 +69,166 @@ function collectRefreshedEvents(target: EventTarget): Array<CustomEvent<SessionR
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('SessionManager', () => {
+  it('does not persist a refresh result that completes after clear', async () => {
+    let resolveRefresh:
+      ((response: { session: { accessToken: string; refreshToken: string } }) => void) | undefined;
+    const transport = createRouterTransport((router) => {
+      router.service(AuthService, {
+        refreshSession() {
+          return new Promise((resolve) => {
+            resolveRefresh = resolve;
+          });
+        },
+      });
+    });
+    const store = new InMemoryCredentialStore();
+    await store.save({ accessToken: 'expired', refreshToken: 'r1' });
+    const session = new SessionManager({ transport, credentialStore: store });
+    const pending = session.withSession((token) =>
+      token === 'expired'
+        ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+        : Promise.resolve(token),
+    );
+
+    await vi.waitFor(() => expect(resolveRefresh).toBeDefined());
+    await session.clear();
+    resolveRefresh?.({ session: { accessToken: 'late-access', refreshToken: 'late-refresh' } });
+
+    await expect(pending).rejects.toMatchObject({ code: Code.Canceled });
+    await expect(store.load()).resolves.toBeUndefined();
+  });
+
+  it('does not let a stale refresh overwrite a newer login', async () => {
+    let resolveRefresh:
+      ((response: { session: { accessToken: string; refreshToken: string } }) => void) | undefined;
+    const transport = createRouterTransport((router) => {
+      router.service(AuthService, {
+        refreshSession() {
+          return new Promise((resolve) => {
+            resolveRefresh = resolve;
+          });
+        },
+      });
+    });
+    const store = new InMemoryCredentialStore();
+    await store.save({ accessToken: 'expired', refreshToken: 'r1' });
+    const session = new SessionManager({ transport, credentialStore: store });
+    const pending = session.withSession((token) =>
+      token === 'expired'
+        ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+        : Promise.resolve(token),
+    );
+
+    await vi.waitFor(() => expect(resolveRefresh).toBeDefined());
+    const newerLogin = { accessToken: 'new-login-access', refreshToken: 'new-login-refresh' };
+    await session.setSession(newerLogin);
+    resolveRefresh?.({ session: { accessToken: 'late-access', refreshToken: 'late-refresh' } });
+
+    await expect(pending).rejects.toMatchObject({ code: Code.Canceled });
+    await expect(store.load()).resolves.toEqual(newerLogin);
+    await expect(session.getAccessToken()).resolves.toBe(newerLogin.accessToken);
+  });
+
+  it('starts a new generation refresh without joining or being cleared by a stale flight', async () => {
+    let resolveOldRefresh:
+      ((response: { session: { accessToken: string; refreshToken: string } }) => void) | undefined;
+    let resolveNewRefresh:
+      ((response: { session: { accessToken: string; refreshToken: string } }) => void) | undefined;
+    let refreshCalls = 0;
+    const transport = createRouterTransport((router) => {
+      router.service(AuthService, {
+        refreshSession(request) {
+          refreshCalls += 1;
+          return new Promise((resolve) => {
+            if (request.refreshToken === 'r1') resolveOldRefresh = resolve;
+            else resolveNewRefresh = resolve;
+          });
+        },
+      });
+    });
+    const store = new InMemoryCredentialStore();
+    await store.save({ accessToken: 'old-access', refreshToken: 'r1' });
+    const session = new SessionManager({ transport, credentialStore: store });
+    const oldRequest = session.withSession((token) =>
+      token === 'old-access'
+        ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+        : Promise.resolve(token),
+    );
+    await vi.waitFor(() => expect(resolveOldRefresh).toBeDefined());
+
+    const newLogin = { accessToken: 'new-access', refreshToken: 'r2' };
+    await session.setSession(newLogin);
+    const newAttempt = () =>
+      session.withSession((token) =>
+        token === 'new-access'
+          ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+          : Promise.resolve(token),
+      );
+    const newRequest = newAttempt();
+    await vi.waitFor(() => expect(resolveNewRefresh).toBeDefined());
+    expect(refreshCalls).toBe(2);
+
+    resolveOldRefresh?.({ session: { accessToken: 'late-old', refreshToken: 'late-r1' } });
+    await expect(oldRequest).rejects.toMatchObject({ code: Code.Canceled });
+
+    const joinedNewRequest = newAttempt();
+    await tick();
+    expect(refreshCalls).toBe(2);
+    resolveNewRefresh?.({ session: { accessToken: 'new-refreshed', refreshToken: 'new-r2' } });
+
+    await expect(newRequest).resolves.toBe('new-refreshed');
+    await expect(joinedNewRequest).resolves.toBe('new-refreshed');
+    await expect(store.load()).resolves.toEqual({
+      accessToken: 'new-refreshed',
+      refreshToken: 'new-r2',
+    });
+  });
+
+  it('orders an in-progress refresh save before clear so clear remains final', async () => {
+    let releaseSave: (() => void) | undefined;
+    const stored: { value: StoredSession | undefined } = {
+      value: { accessToken: 'expired', refreshToken: 'r1' },
+    };
+    const store = {
+      load() {
+        return Promise.resolve(stored.value);
+      },
+      async save(session: StoredSession) {
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        stored.value = session;
+      },
+      clear() {
+        stored.value = undefined;
+        return Promise.resolve();
+      },
+    };
+    const { transport } = transportWithRefresh(() => ({
+      accessToken: 'new-access',
+      refreshToken: 'new-refresh',
+    }));
+    const session = new SessionManager({ transport, credentialStore: store });
+    const pending = session.withSession((token) =>
+      token === 'expired'
+        ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+        : Promise.resolve(token),
+    );
+
+    await vi.waitFor(() => expect(releaseSave).toBeDefined());
+    let clearFinished = false;
+    const clearing = session.clear().then(() => {
+      clearFinished = true;
+    });
+    await tick();
+    expect(clearFinished).toBe(false);
+    releaseSave?.();
+
+    await clearing;
+    await expect(pending).rejects.toMatchObject({ code: Code.Canceled });
+    expect(stored.value).toBeUndefined();
+  });
+
   it('retries once on Unauthenticated by refreshing, then succeeds with the new token', async () => {
     const { transport } = transportWithRefresh(() => ({
       accessToken: 'new-access-token',
@@ -407,6 +568,38 @@ describe('SessionManager cross-tab storage sync (B-169)', () => {
 
     await vi.waitFor(() => expect(listener).toHaveBeenCalled());
     expect(session.getSnapshot()).toEqual({ signedIn: false, expiresAt: undefined });
+  });
+
+  it('does not persist a refresh that completes after a foreign logout event', async () => {
+    const target = stubWindow();
+    let resolveRefresh:
+      ((response: { session: { accessToken: string; refreshToken: string } }) => void) | undefined;
+    const transport = createRouterTransport((router) => {
+      router.service(AuthService, {
+        refreshSession() {
+          return new Promise((resolve) => {
+            resolveRefresh = resolve;
+          });
+        },
+      });
+    });
+    const store = new InMemoryCredentialStore();
+    await store.save({ accessToken: 'expired', refreshToken: 'r1' });
+    const session = new SessionManager({ transport, credentialStore: store, storageKey: KEY });
+    const pending = session.withSession((token) =>
+      token === 'expired'
+        ? Promise.reject(new ConnectError('expired', Code.Unauthenticated))
+        : Promise.resolve(token),
+    );
+
+    await vi.waitFor(() => expect(resolveRefresh).toBeDefined());
+    await store.clear();
+    target.dispatchEvent(new FakeStorageEvent(KEY));
+    await vi.waitFor(async () => expect(await session.getAccessToken()).toBeUndefined());
+    resolveRefresh?.({ session: { accessToken: 'late-access', refreshToken: 'late-refresh' } });
+
+    await expect(pending).rejects.toMatchObject({ code: Code.Canceled });
+    await expect(store.load()).resolves.toBeUndefined();
   });
 
   it('ignores storage events for other keys', async () => {

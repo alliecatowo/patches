@@ -157,7 +157,11 @@ export class SessionManager {
   private readonly storageKey: string | undefined;
   private current: StoredSession | undefined;
   private loaded = false;
-  private refreshing: Promise<StoredSession> | undefined;
+  private refreshing: { generation: number; promise: Promise<StoredSession> } | undefined;
+  /** Invalidates work started for an older login/logout generation. */
+  private sessionGeneration = 0;
+  /** Keep asynchronous credential writes ordered so a delayed save cannot follow clear. */
+  private storeMutation: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<SessionListener>();
   private snapshot: SessionSnapshot = SIGNED_OUT_SNAPSHOT;
 
@@ -235,19 +239,25 @@ export class SessionManager {
 
   /** Replaces the held session (e.g. right after `Login`) and persists it. */
   async setSession(session: StoredSession): Promise<void> {
+    const generation = ++this.sessionGeneration;
     this.current = session;
     this.loaded = true;
-    await this.store.save(session);
+    await this.enqueueStoreMutation(async () => {
+      if (generation !== this.sessionGeneration) return;
+      await this.store.save(session);
+    });
+    if (generation !== this.sessionGeneration) throw sessionChanged();
     this.commit();
   }
 
   /** Drops the session (e.g. `Logout`). Does not call the server — callers issue the
    * `Logout` RPC themselves before or after clearing local state. */
   async clear(): Promise<void> {
+    const generation = ++this.sessionGeneration;
     this.current = undefined;
     this.loaded = true;
-    await this.store.clear();
-    this.commit();
+    await this.enqueueStoreMutation(() => this.store.clear());
+    if (generation === this.sessionGeneration) this.commit();
   }
 
   /**
@@ -258,7 +268,9 @@ export class SessionManager {
    * refresh token itself is no longer valid and the caller must sign in again.
    */
   async withSession<T>(fn: (accessToken: string) => Promise<T>): Promise<T> {
+    const generation = this.sessionGeneration;
     const token = await this.getAccessToken();
+    if (generation !== this.sessionGeneration) throw sessionChanged();
     if (token === undefined) {
       throw new ConnectError('Not signed in.', Code.Unauthenticated);
     }
@@ -266,10 +278,12 @@ export class SessionManager {
       return await fn(token);
     } catch (error) {
       if (!isUnauthenticated(error)) throw error;
+      if (generation !== this.sessionGeneration) throw sessionChanged();
       let refreshed: StoredSession;
       try {
         refreshed = await this.refresh();
       } catch (refreshError) {
+        if (generation !== this.sessionGeneration) throw sessionChanged();
         // Only a definitive auth rejection means the refresh token is dead (rotated-then-
         // reused, expired, or family revoked). Holding onto it would loop 401→refresh→fail
         // against the node's reuse-detection, so drop the pair and let the caller route to
@@ -278,6 +292,7 @@ export class SessionManager {
         if (isDefinitiveAuthFailure(refreshError)) await this.clear();
         throw refreshError;
       }
+      if (generation !== this.sessionGeneration) throw sessionChanged();
       return fn(refreshed.accessToken);
     }
   }
@@ -300,13 +315,26 @@ export class SessionManager {
    */
   private readonly handleStorageEvent = (event: StorageEvent): void => {
     if (this.storageKey === undefined || event.key !== this.storageKey) return;
+    // Fence pending refreshes immediately, before the asynchronous store read below. An
+    // old refresh must not write between a foreign clear and our adoption of that clear.
+    this.sessionGeneration += 1;
     // Read failure keeps the last-known snapshot; the next RPC re-loads and surfaces
     // the real store error through its caller.
     void this.reloadFromCredentialStore().catch(() => undefined);
   };
 
   private async reloadFromCredentialStore(): Promise<void> {
-    this.current = await this.store.load();
+    const generation = this.sessionGeneration;
+    const stored = await this.store.load();
+    if (generation !== this.sessionGeneration) return;
+    if (
+      stored?.accessToken !== this.current?.accessToken ||
+      stored?.refreshToken !== this.current?.refreshToken
+    ) {
+      // A foreign login/logout/rotation supersedes any refresh already in flight here.
+      this.sessionGeneration += 1;
+    }
+    this.current = stored;
     this.loaded = true;
     this.commit();
   }
@@ -322,16 +350,19 @@ export class SessionManager {
   }
 
   private async refresh(): Promise<StoredSession> {
-    if (this.refreshing === undefined) {
-      this.refreshing = this.doRefresh().finally(() => {
-        this.refreshing = undefined;
-      });
-    }
-    return this.refreshing;
+    const generation = this.sessionGeneration;
+    if (this.refreshing?.generation === generation) return this.refreshing.promise;
+
+    const promise = this.doRefresh(generation).finally(() => {
+      if (this.refreshing?.promise === promise) this.refreshing = undefined;
+    });
+    this.refreshing = { generation, promise };
+    return promise;
   }
 
-  private async doRefresh(): Promise<StoredSession> {
+  private async doRefresh(generation: number): Promise<StoredSession> {
     await this.ensureLoaded();
+    if (generation !== this.sessionGeneration) throw sessionChanged();
     const refreshToken = this.current?.refreshToken;
     if (refreshToken === undefined) {
       throw new ConnectError('No session to refresh.', Code.Unauthenticated);
@@ -341,6 +372,7 @@ export class SessionManager {
     // duplicate refresh flags reuse and revokes the whole family" into "loser adopts
     // the winner's pair". Only hit the network when the stored token is still ours.
     const stored = await this.store.load();
+    if (generation !== this.sessionGeneration) throw sessionChanged();
     if (stored !== undefined && stored.refreshToken !== refreshToken) {
       this.current = stored;
       this.commit();
@@ -349,7 +381,14 @@ export class SessionManager {
       emitSessionRefreshed(stored.accessToken);
       return stored;
     }
-    const response = await this.authClient.refreshSession({ refreshToken });
+    let response: Awaited<ReturnType<typeof this.authClient.refreshSession>>;
+    try {
+      response = await this.authClient.refreshSession({ refreshToken });
+    } catch (error) {
+      if (generation !== this.sessionGeneration) throw sessionChanged();
+      throw error;
+    }
+    if (generation !== this.sessionGeneration) throw sessionChanged();
     if (response.session === undefined) {
       throw new ConnectError('Refresh returned no session.', Code.Unknown);
     }
@@ -360,7 +399,7 @@ export class SessionManager {
       accessToken: response.session.accessToken,
       refreshToken: response.session.refreshToken,
     };
-    await this.setSession(next);
+    await this.setRefreshedSession(next, generation);
     // Fired at commit time (not on `withSession`'s return) on purpose: the tokens are
     // already rotated and persisted here, so UI reacting now is correct even if the
     // retried call goes on to fail for an unrelated reason. Single-flight means one
@@ -368,6 +407,33 @@ export class SessionManager {
     emitSessionRefreshed(next.accessToken);
     return next;
   }
+
+  private async setRefreshedSession(session: StoredSession, generation: number): Promise<void> {
+    if (generation !== this.sessionGeneration) throw sessionChanged();
+    this.current = session;
+    this.loaded = true;
+    try {
+      await this.enqueueStoreMutation(async () => {
+        if (generation !== this.sessionGeneration) return;
+        await this.store.save(session);
+      });
+    } catch (error) {
+      if (generation !== this.sessionGeneration) throw sessionChanged();
+      throw error;
+    }
+    if (generation !== this.sessionGeneration) throw sessionChanged();
+    this.commit();
+  }
+
+  private enqueueStoreMutation(mutation: () => Promise<void>): Promise<void> {
+    const pending = this.storeMutation.then(mutation, mutation);
+    this.storeMutation = pending.catch(() => undefined);
+    return pending;
+  }
+}
+
+function sessionChanged(): ConnectError {
+  return new ConnectError('Session changed while the request was in flight.', Code.Canceled);
 }
 
 function isUnauthenticated(error: unknown): boolean {

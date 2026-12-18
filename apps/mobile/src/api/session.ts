@@ -2,7 +2,7 @@ import type { Actor, Session } from '@patches/proto/es';
 
 import { isDefinitiveAuthFailure, isTransientError } from '@patches/client';
 
-import { api, sessionManager, setSessionDeadHandler } from './client.js';
+import { api, credentialStore, sessionManager, setSessionDeadHandler } from './client.js';
 
 /**
  * The signed-in actor the UI renders from. Deliberately in-memory only (no persistence
@@ -49,11 +49,56 @@ export async function establishSession(session: Session): Promise<void> {
   setCurrentActor(session.actor);
 }
 
-/** Signs out locally. Does not call the server — a caller who wants the refresh token
- * invalidated server-side too should issue `AuthService.Logout` first. */
-export async function signOut(): Promise<void> {
-  await sessionManager.clear();
-  setCurrentActor(null);
+export interface SignOutResult {
+  /** False when credentials could not be read or the server could not revoke the token. */
+  serverRevoked: boolean;
+  /** False when SecureStore rejected the local credential deletion. */
+  localCleared: boolean;
+}
+
+let signOutInFlight: Promise<SignOutResult> | undefined;
+
+/** Revokes the current refresh token when possible, then always clears the local session.
+ * Concurrent taps share one operation. Network and SecureStore failures are returned to
+ * the caller so the UI can explain which cleanup step needs attention without leaving the
+ * app looking signed in. */
+export function signOut(): Promise<SignOutResult> {
+  if (signOutInFlight !== undefined) return signOutInFlight;
+
+  signOutInFlight = performSignOut().finally(() => {
+    signOutInFlight = undefined;
+  });
+  return signOutInFlight;
+}
+
+async function performSignOut(): Promise<SignOutResult> {
+  let serverRevoked = true;
+  let localCleared = true;
+
+  try {
+    const credentials = await credentialStore.load();
+    if (credentials !== undefined) {
+      // Keep the local exit responsive even if an offline transport never settles. Auth
+      // calls default to 15 seconds; sign-out only needs a short best-effort window.
+      await api.auth.logout({ refreshToken: credentials.refreshToken }, { timeoutMs: 5_000 });
+    }
+  } catch {
+    // A failed read prevents revocation; an offline server can also reject Logout. Neither
+    // failure should keep this device's signed-in UI or tokens around.
+    serverRevoked = false;
+  } finally {
+    try {
+      await sessionManager.clear();
+    } catch {
+      // SessionManager drops its in-memory tokens before deleting SecureStore. Keep the
+      // actor/UI in sync even if persistent deletion itself fails.
+      localCleared = false;
+    } finally {
+      setCurrentActor(null);
+    }
+  }
+
+  return { serverRevoked, localCleared };
 }
 
 /**

@@ -64,3 +64,16 @@ scripts). Real clients implement the three-method interface themselves: the web 
 against `localStorage` keyed by node origin, RN against `expo-secure-store`, matching
 ADR 0016 §5's token-binding rule (a token is bound to the node that issued it and must
 never be sent anywhere else).
+
+### Session changes during refresh
+
+After a login, call `session.setSession(pair)`. On sign-out, call the server's
+`Logout` RPC and await `session.clear()` even if the network request fails.
+`clear()` handles local credentials only. Report any failure to clear persistent
+storage so the user knows that credentials may remain on the device.
+
+Requests in the same session share a refresh. Replacing or clearing the session
+invalidates an older refresh. A waiting caller can receive `Code.Canceled` and
+should discard the stale request instead of retrying it under the new account.
+The manager orders credential writes so a successful clear follows any earlier
+save that was already in progress.
