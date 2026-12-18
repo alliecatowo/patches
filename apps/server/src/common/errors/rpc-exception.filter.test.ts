@@ -1,6 +1,7 @@
 import { NotFoundException, type ArgumentsHost } from '@nestjs/common';
 import { status as GrpcStatus } from '@grpc/grpc-js';
 import { RpcException } from '@nestjs/microservices';
+import { firstValueFrom } from 'rxjs';
 import { describe, expect, it } from 'vitest';
 
 import { runWithRequestContext } from '../context/request-context.js';
@@ -57,6 +58,17 @@ describe('RpcExceptionsFilter (spec §57)', () => {
       expect(error.message).toBe('That actor does not exist.');
       expect(error.details).toBe('That actor does not exist.');
       expect(error.metadata.get('x-patches-error-code')[0]).toBe('ACTOR_NOT_FOUND');
+    });
+
+    it('keeps the rejecting RPC id when another context subscribes later', async () => {
+      const filter = new RpcExceptionsFilter();
+      const failure = withRequestId('original', () =>
+        filter.catch(AppError.validation('bad input'), STUB_HOST),
+      );
+      const error = await withRequestId('unrelated', () =>
+        firstValueFrom(failure).catch((reason: unknown) => reason as CaughtError),
+      );
+      expect(error.metadata.get('x-request-id')).toEqual(['original']);
     });
 
     it('echoes the request id from the ambient request context', async () => {

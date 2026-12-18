@@ -50,7 +50,7 @@ vi.mock('@opentelemetry/exporter-trace-otlp-grpc', () => ({
   }),
 }));
 
-vi.mock('@opentelemetry/sdk-trace-base', () => ({
+vi.mock('@opentelemetry/sdk-trace', () => ({
   ConsoleSpanExporter: vi.fn(function (this: { kind: string }) {
     this.kind = 'console';
   }),
