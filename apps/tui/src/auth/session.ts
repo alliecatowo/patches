@@ -79,6 +79,25 @@ function isUnauthenticated(error: unknown): boolean {
   return grpcStatusCode(error) === 16;
 }
 
+function isDefinitiveAuthRejection(error: unknown): boolean {
+  // 16 == UNAUTHENTICATED, 7 == PERMISSION_DENIED — the server definitively
+  // rejected the stored refresh token. Anything else (UNAVAILABLE, timeouts,
+  // TLS/network errors) is a service/transport error, not "signed out".
+  const code = grpcStatusCode(error);
+  return code === 16 || code === 7;
+}
+
+/**
+ * Discriminated outcome of {@link SessionManager.restoreDetailed}, separating
+ * genuinely signed-out state from local credential-storage errors (e.g. EACCES)
+ * and unreachable/failing services so CLI commands never lie "Not signed in".
+ */
+export type RestoreResult =
+  | { status: 'restored'; session: ActiveSession }
+  | { status: 'signed_out' }
+  | { status: 'storage_error'; error: unknown }
+  | { status: 'service_error'; error: unknown };
+
 function requireDate(timestamp: Session['accessExpiresAt'], field: string): Date {
   const date = toDate(timestamp);
   if (date === undefined) throw new Error(`Server session is missing ${field}.`);
@@ -129,41 +148,75 @@ export class SessionManager {
 
   /**
    * Looks for a stored refresh token for this node and exchanges it for a
+   * fresh session, distinguishing signed-out state from local credential-store
+   * errors and unreachable/failing services. Awaits persisting the rotated
+   * refresh token before returning so short-lived CLI commands never drop it.
+   */
+  async restoreDetailed(userId?: string): Promise<RestoreResult> {
+    let stored: StoredCredential | undefined;
+    try {
+      stored = await this.store.get(this.nodeOrigin, userId);
+    } catch (error) {
+      return { status: 'storage_error', error };
+    }
+    if (stored === undefined) return { status: 'signed_out' };
+
+    let response: RefreshSessionResponse;
+    try {
+      response = await this.api.refreshSession({ refreshToken: stored.refreshToken });
+    } catch (error) {
+      if (isDefinitiveAuthRejection(error)) return { status: 'signed_out' };
+      return { status: 'service_error', error };
+    }
+
+    let built: { active: ActiveSession; stored: StoredCredential };
+    try {
+      built = this.buildSession(response.session, stored.userId);
+    } catch (error) {
+      return { status: 'service_error', error };
+    }
+
+    try {
+      await this.persist(built.stored, true);
+    } catch (error) {
+      return { status: 'storage_error', error };
+    }
+
+    this.commitSession(built.active);
+    return { status: 'restored', session: built.active };
+  }
+
+  /**
+   * Looks for a stored refresh token for this node and exchanges it for a
    * fresh session. Resolves to `undefined` (never rejects) when there is
    * nothing stored, or what is stored no longer works — the caller's next
    * step in both cases is the same: show the logged-out UI.
    */
   async restore(userId?: string): Promise<ActiveSession | undefined> {
-    try {
-      const stored = await this.store.get(this.nodeOrigin, userId);
-      if (stored === undefined) return undefined;
-      const response = await this.api.refreshSession({ refreshToken: stored.refreshToken });
-      return this.applySession(response.session, stored.userId);
-    } catch {
-      return undefined;
-    }
+    const outcome = await this.restoreDetailed(userId);
+    return outcome.status === 'restored' ? outcome.session : undefined;
   }
 
   async register(request: RegisterRequest): Promise<ActiveSession> {
     const response = await this.api.register(request);
-    return this.applySession(response.session);
+    return this.applySession(response.session, undefined, { propagateStoreError: true });
   }
 
   async loginWithPassword(emailOrHandle: string, password: string): Promise<ActiveSession> {
     const response = await this.api.login({ emailOrHandle, password });
-    return this.applySession(response.session);
+    return this.applySession(response.session, undefined, { propagateStoreError: true });
   }
 
   /** P15-003: redeems a single-use recovery code, the same way `loginWithPassword` redeems a
    * password. */
   async loginWithRecoveryCode(emailOrHandle: string, code: string): Promise<ActiveSession> {
     const response = await this.api.recoveryLogin({ emailOrHandle, code });
-    return this.applySession(response.session);
+    return this.applySession(response.session, undefined, { propagateStoreError: true });
   }
 
   /** Applies a session already obtained via `ssh-login.ts`'s `performSshLogin`. */
-  applySshLoginResult(response: CompleteSshLoginResponse): Promise<ActiveSession> {
-    return Promise.resolve(this.applySession(response.session));
+  async applySshLoginResult(response: CompleteSshLoginResponse): Promise<ActiveSession> {
+    return this.applySession(response.session, undefined, { propagateStoreError: true });
   }
 
   async logout(): Promise<void> {
@@ -201,9 +254,7 @@ export class SessionManager {
     if (this.current === undefined) throw new SessionExpiredError();
     const { refreshToken, userId } = this.current;
     const response = await this.api.refreshSession({ refreshToken });
-    const active = this.applySession(response.session, userId);
-    await this.persisting;
-    return active;
+    return this.applySession(response.session, userId, { propagateStoreError: false });
   }
 
   /**
@@ -303,7 +354,10 @@ export class SessionManager {
     this.emit({ type: 'reauthCancelled' });
   }
 
-  private applySession(session: Session | undefined, fallbackUserId?: string): ActiveSession {
+  private buildSession(
+    session: Session | undefined,
+    fallbackUserId?: string,
+  ): { active: ActiveSession; stored: StoredCredential } {
     if (session === undefined) throw new Error('The server did not return a session.');
 
     const userId = session.actor?.id ?? fallbackUserId;
@@ -321,10 +375,6 @@ export class SessionManager {
       refreshExpiresAt: requireDate(session.refreshExpiresAt, 'refresh_expires_at'),
       emailVerified: session.emailVerified,
     };
-    this.current = active;
-    // B-040: every RPC without an explicit token now falls back to this one, so reads made
-    // by a signed-in user are authenticated even on a node that forbids anonymous reads.
-    setAmbientAccessToken(active.accessToken);
 
     const stored: StoredCredential = {
       nodeOrigin: this.nodeOrigin,
@@ -333,13 +383,39 @@ export class SessionManager {
       refreshToken: session.refreshToken,
       refreshExpiresAt: active.refreshExpiresAt.toISOString(),
     };
-    // Persisting is fire-and-forget from the caller's point of view — a failed
-    // write must not fail the login/refresh itself, only mean the next process
-    // start has to log in again. `SessionManager` has no logger of its own
-    // (spec §68/tui.md: no console.* in the render path), so this is silent by
-    // design rather than an oversight.
-    this.persisting = this.store.set(stored).catch(() => undefined);
 
+    return { active, stored };
+  }
+
+  private commitSession(active: ActiveSession): void {
+    this.current = active;
+    // B-040: every RPC without an explicit token now falls back to this one, so reads made
+    // by a signed-in user are authenticated even on a node that forbids anonymous reads.
+    setAmbientAccessToken(active.accessToken);
+  }
+
+  private async persist(stored: StoredCredential, propagateError: boolean): Promise<void> {
+    const write = this.store.set(stored);
+    this.persisting = write.catch(() => {
+      // Errors are surfaced via `await write` below when `propagateError` is true;
+      // this catch only keeps the tracked `persisting` promise from triggering an
+      // unhandled rejection when mid-session refresh tolerates storage failures.
+    });
+    if (propagateError) {
+      await write;
+    } else {
+      await this.persisting;
+    }
+  }
+
+  private async applySession(
+    session: Session | undefined,
+    fallbackUserId?: string,
+    options: { propagateStoreError: boolean } = { propagateStoreError: true },
+  ): Promise<ActiveSession> {
+    const { active, stored } = this.buildSession(session, fallbackUserId);
+    await this.persist(stored, options.propagateStoreError);
+    this.commitSession(active);
     return active;
   }
 }

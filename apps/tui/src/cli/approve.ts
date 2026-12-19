@@ -8,6 +8,7 @@ import {
   newSessionManager,
   openCredentialStore,
   reportAuthError,
+  stripSharedAuthFlags,
 } from './auth-shared.js';
 import type { CliIo } from './io.js';
 
@@ -47,8 +48,9 @@ export interface ApproveDeps {
 export async function runApprove(rest: readonly string[], deps: ApproveDeps): Promise<number> {
   const { io, env, target, insecure } = deps;
 
-  const args = rest.filter((argument) => argument !== '--yes');
-  const skipConfirm = rest.includes('--yes');
+  const cleaned = stripSharedAuthFlags(rest);
+  const args = cleaned.filter((argument) => argument !== '--yes');
+  const skipConfirm = cleaned.includes('--yes');
   const [first] = args;
 
   if (first === '-h' || first === '--help') {
@@ -66,11 +68,16 @@ export async function runApprove(rest: readonly string[], deps: ApproveDeps): Pr
   try {
     const store = await openCredentialStore(io, env, rest);
     const manager = newSessionManager(api, store, target);
-    const session = await manager.restore();
-    if (session === undefined) {
+    const outcome = await manager.restoreDetailed();
+    if (outcome.status === 'signed_out') {
       io.stderr(`Not signed in on ${target}. Run \`patches login\` first.\n`);
       return 1;
     }
+    if (outcome.status === 'storage_error' || outcome.status === 'service_error') {
+      reportAuthError(io, outcome.error, target);
+      return 1;
+    }
+    const { session } = outcome;
 
     // Show what's about to be approved and require an explicit yes before it happens (spec:
     // nothing server-side can tell "the account holder approving their own login" apart from

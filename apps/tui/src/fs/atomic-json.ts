@@ -31,7 +31,11 @@ export function writeFileAtomic(
         if (options.mode !== undefined) await chmod(temporary, options.mode);
         await rename(temporary, path);
       } catch (error) {
-        await rm(temporary, { force: true });
+        try {
+          await rm(temporary, { force: true });
+        } catch {
+          // Best-effort temp cleanup: never mask the original write/rename failure.
+        }
         throw error;
       }
     });
@@ -52,16 +56,39 @@ export async function quarantineFile(path: string): Promise<void> {
   }
 }
 
+export interface ReadJsonOptions {
+  /**
+   * When true, `EACCES`/`EPERM` read failures reject instead of returning `fallback`
+   * (used by credential stores so an unreadable file is never treated as signed-out
+   * or quarantined).
+   */
+  rethrowPermissionErrors?: boolean;
+}
+
+function errnoCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+  const { code } = error as { code?: unknown };
+  return typeof code === 'string' ? code : undefined;
+}
+
 /**
  * Reads and parses JSON. A missing file or a corrupt/truncated one yields `fallback`
  * (the corrupt file is quarantined) instead of rejecting — a half-written state file must
  * never stop the app from launching.
  */
-export async function readJsonOr<T>(path: string, fallback: T): Promise<T> {
+export async function readJsonOr<T>(
+  path: string,
+  fallback: T,
+  options: ReadJsonOptions = {},
+): Promise<T> {
   let raw: string;
   try {
     raw = await readFile(path, 'utf8');
-  } catch {
+  } catch (error) {
+    const code = errnoCode(error);
+    if (options.rethrowPermissionErrors === true && (code === 'EACCES' || code === 'EPERM')) {
+      throw error;
+    }
     return fallback;
   }
   try {

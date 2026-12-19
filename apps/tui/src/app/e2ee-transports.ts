@@ -390,7 +390,8 @@ export function createEnrollmentTransport(
 ): EnrollmentTransport {
   return {
     async getCapability(): Promise<EnrollmentCapability | undefined> {
-      const response = await options.api.getE2eeCapability({});
+      const accessToken = await options.accessToken();
+      const response = await options.api.getE2eeCapability({}, accessToken);
       if (response.capability?.state === undefined) return undefined;
       return {
         state: response.capability.state,

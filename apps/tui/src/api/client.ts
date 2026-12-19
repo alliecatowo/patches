@@ -335,9 +335,10 @@ function buildMethods(sdk: PatchesSdk) {
     listPendingDeviceLinks: requiredToken(sdk.e2ee.listPendingDeviceLinks),
     cancelDeviceLink: requiredToken(sdk.e2ee.cancelDeviceLink),
     revokeDevice: requiredToken(sdk.e2ee.revokeDevice),
-    // Capability is published pre-enrollment so a client can discover availability
-    // before offering anything (spec §183) — no access token required.
-    getE2eeCapability: noToken(sdk.e2ee.getE2eeCapability),
+    // `E2eeController` is guarded by `AuthGuard` on the server; `optionalToken` forwards
+    // an explicit Bearer token (or the signed-in session's ambient token) while keeping
+    // 1-arg call sites source-compatible.
+    getE2eeCapability: optionalToken(sdk.e2ee.getE2eeCapability),
     getE2eeConversationState: requiredToken(sdk.e2ee.getE2eeConversationState),
     listE2eeGroupControlEvents: requiredToken(sdk.e2ee.listE2eeGroupControlEvents),
     // B-101 send/receive runtime: prekey claim, fanout acceptance, and the device

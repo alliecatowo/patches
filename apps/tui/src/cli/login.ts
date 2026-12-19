@@ -1,3 +1,4 @@
+import type { PatchesApi } from '../api/client.js';
 import { performSshLogin } from '../auth/ssh-login.js';
 import { SessionManager } from '../auth/session.js';
 import {
@@ -5,6 +6,7 @@ import {
   openCredentialStore,
   reportAuthError,
   resolveSshIdentity,
+  stripSharedAuthFlags,
 } from './auth-shared.js';
 import type { CliIo } from './io.js';
 
@@ -40,6 +42,7 @@ Options:
 `;
 
 export function parseLoginFlags(rest: readonly string[]): LoginFlags | { error: string } {
+  const args = stripSharedAuthFlags(rest);
   const flags: LoginFlags = {
     ssh: false,
     password: false,
@@ -47,8 +50,8 @@ export function parseLoginFlags(rest: readonly string[]): LoginFlags | { error: 
     passwordStdin: false,
     help: false,
   };
-  for (let index = 0; index < rest.length; index += 1) {
-    const argument = rest[index];
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
     switch (argument) {
       case '-h':
       case '--help':
@@ -68,7 +71,7 @@ export function parseLoginFlags(rest: readonly string[]): LoginFlags | { error: 
         break;
       case '--email-or-handle':
       case '--ssh-key': {
-        const value = rest[index + 1];
+        const value = args[index + 1];
         if (value === undefined) return { error: `${argument} needs a value.` };
         index += 1;
         if (argument === '--email-or-handle') flags.emailOrHandle = value;
@@ -90,6 +93,8 @@ export interface LoginDeps {
   env: NodeJS.ProcessEnv;
   target: string;
   insecure: boolean;
+  /** Test seam for injecting a fake API client while keeping real credential-store behavior. */
+  createApi?: ((target: string, insecure: boolean) => PatchesApi) | undefined;
 }
 
 export async function runLogin(rest: readonly string[], deps: LoginDeps): Promise<number> {
@@ -119,7 +124,7 @@ export async function runLogin(rest: readonly string[], deps: LoginDeps): Promis
     return 1;
   }
 
-  const api = createApi(target, insecure);
+  const api = (deps.createApi ?? createApi)(target, insecure);
   try {
     const store = await openCredentialStore(io, env, rest);
     const manager = new SessionManager({ api, store, nodeOrigin: target });

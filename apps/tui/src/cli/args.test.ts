@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { DEFAULT_TARGET, parseArgs } from './args.js';
+import {
+  ALLOW_INSECURE_CREDENTIAL_FILE_FLAG,
+  DEFAULT_TARGET,
+  parseArgs,
+  stripSharedAuthFlags,
+} from './args.js';
 
 describe('parseArgs', () => {
   it('opens the TUI against the default local server with no arguments', () => {
@@ -221,5 +226,24 @@ describe('parseArgs subcommand argument hijacking', () => {
     expect(parsed.command).toBe('tag');
     expect(parsed.target).toBe('a:1');
     expect(parsed.insecure).toBe(true);
+  });
+
+  it('accepts --allow-insecure-credential-file before or after any subcommand', () => {
+    const before = parseArgs([
+      ALLOW_INSECURE_CREDENTIAL_FILE_FLAG,
+      'whoami',
+      '--server',
+      '127.0.0.1:50051',
+      '--insecure',
+    ]);
+    expect(before.error).toBeUndefined();
+    expect(before.command).toBe('whoami');
+    expect(before.rest).toEqual([ALLOW_INSECURE_CREDENTIAL_FILE_FLAG]);
+
+    const after = parseArgs(['register', '--handle', 'alice', ALLOW_INSECURE_CREDENTIAL_FILE_FLAG]);
+    expect(after.error).toBeUndefined();
+    expect(after.command).toBe('register');
+    expect(after.rest).toEqual(['--handle', 'alice', ALLOW_INSECURE_CREDENTIAL_FILE_FLAG]);
+    expect(stripSharedAuthFlags(after.rest)).toEqual(['--handle', 'alice']);
   });
 });

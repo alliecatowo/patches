@@ -10,9 +10,15 @@ import type {
 import { present } from '../api/present.js';
 import { describeGrpcError } from '../api/errors.js';
 import { type PatchesApi } from '../api/client.js';
+import { isCredentialStoreError } from '../auth/credential-store.js';
 import { SessionManager } from '../auth/session.js';
 import { sanitizeForTerminal } from '../format/sanitize.js';
-import { createApi, openCredentialStore } from './auth-shared.js';
+import {
+  createApi,
+  openCredentialStore,
+  reportAuthError,
+  stripSharedAuthFlags,
+} from './auth-shared.js';
 import type { CliIo } from './io.js';
 
 /**
@@ -109,16 +115,24 @@ function commandApi(api: PatchesApi, accessToken: string): DmCommandApi {
   };
 }
 
-async function openCurrentSession(deps: DmDeps): Promise<DmCommandSession | undefined> {
+async function openCurrentSession(
+  deps: DmDeps,
+  rawRest: readonly string[],
+): Promise<DmCommandSession | undefined> {
   if (deps.openSession !== undefined) return deps.openSession();
 
   const sessionApi = createApi(deps.target, deps.insecure);
   try {
-    const store = await openCredentialStore(deps.io, deps.env);
+    const store = await openCredentialStore(deps.io, deps.env, rawRest);
     const manager = new SessionManager({ api: sessionApi, store, nodeOrigin: deps.target });
-    const session = await manager.restore();
-    if (session === undefined) {
+    const outcome = await manager.restoreDetailed();
+    if (outcome.status === 'signed_out') {
       deps.io.stderr(`Not signed in on ${deps.target}. Run \`patches login\`.\n`);
+      sessionApi.close();
+      return undefined;
+    }
+    if (outcome.status === 'storage_error' || outcome.status === 'service_error') {
+      reportAuthError(deps.io, outcome.error, deps.target);
       sessionApi.close();
       return undefined;
     }
@@ -147,6 +161,10 @@ function actorLabel(actor: { handle: string; displayName: string } | null | unde
 }
 
 function reportDmError(io: CliIo, error: unknown, target: string): void {
+  if (isCredentialStoreError(error)) {
+    reportAuthError(io, error, target);
+    return;
+  }
   const friendly = describeGrpcError(error, target);
   io.stderr(`${oneLine(friendly.title)}\n`);
   if (friendly.hint !== '') io.stderr(`${oneLine(friendly.hint)}\n`);
@@ -163,11 +181,12 @@ function conversationActors(
 
 async function withSession(
   deps: DmDeps,
+  rawRest: readonly string[],
   operation: (session: DmCommandSession) => Promise<void | number>,
 ): Promise<number> {
   let session: DmCommandSession | undefined;
   try {
-    session = await openCurrentSession(deps);
+    session = await openCurrentSession(deps, rawRest);
     if (session === undefined) return 1;
     deps.io.stdout(`${DM_NOTICE}\n`);
     // An operation may return its own exit code (e.g. a local pre-check refusal); absent
@@ -182,7 +201,11 @@ async function withSession(
   }
 }
 
-async function runList(rest: readonly string[], deps: DmDeps): Promise<number> {
+async function runList(
+  rest: readonly string[],
+  deps: DmDeps,
+  rawRest: readonly string[],
+): Promise<number> {
   const flags = parsePageFlags(rest);
   if ('error' in flags) {
     deps.io.stderr(`${flags.error}\n\n${USAGE}`);
@@ -192,7 +215,7 @@ async function runList(rest: readonly string[], deps: DmDeps): Promise<number> {
     deps.io.stdout(USAGE);
     return 0;
   }
-  return withSession(deps, async ({ api }) => {
+  return withSession(deps, rawRest, async ({ api }) => {
     const response = await api.listConversations({ cursor: flags.cursor, limit: flags.limit });
     if (response.conversations.length === 0) {
       deps.io.stdout('No conversations.\n');
@@ -225,7 +248,7 @@ function refuseHeadlessContentAccess(rest: readonly string[], deps: DmDeps): num
 
 /** Headless conversation-listing counterpart of the interactive screen. */
 export async function runDm(rest: readonly string[], deps: DmDeps): Promise<number> {
-  const [subcommand, ...remaining] = rest;
+  const [subcommand, ...remaining] = stripSharedAuthFlags(rest);
   if (subcommand === '-h' || subcommand === '--help') {
     deps.io.stdout(USAGE);
     return 0;
@@ -234,7 +257,7 @@ export async function runDm(rest: readonly string[], deps: DmDeps): Promise<numb
     deps.io.stderr(`A subcommand is required.\n\n${USAGE}`);
     return 1;
   }
-  if (subcommand === 'list') return runList(remaining, deps);
+  if (subcommand === 'list') return runList(remaining, deps, rest);
   if (subcommand === 'send') return refuseHeadlessContentAccess(remaining, deps);
   if (subcommand === 'read') return refuseHeadlessContentAccess(remaining, deps);
   deps.io.stderr(`Unknown dm subcommand: ${subcommand}\n\n${USAGE}`);

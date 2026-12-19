@@ -1,5 +1,10 @@
 import { SessionManager } from '../auth/session.js';
-import { createApi, openCredentialStore, reportAuthError } from './auth-shared.js';
+import {
+  createApi,
+  openCredentialStore,
+  reportAuthError,
+  stripSharedAuthFlags,
+} from './auth-shared.js';
 import type { CliIo } from './io.js';
 
 const USAGE = `Usage: patches recovery-codes [--yes]
@@ -27,11 +32,12 @@ export async function runRecoveryCodes(
   deps: RecoveryCodesDeps,
 ): Promise<number> {
   const { io, env, target, insecure } = deps;
-  if (rest.includes('-h') || rest.includes('--help')) {
+  const args = stripSharedAuthFlags(rest);
+  if (args.includes('-h') || args.includes('--help')) {
     io.stdout(USAGE);
     return 0;
   }
-  const skipConfirm = rest.includes('--yes');
+  const skipConfirm = args.includes('--yes');
 
   if (!skipConfirm && io.isTTY) {
     const answer = (
@@ -51,9 +57,13 @@ export async function runRecoveryCodes(
   try {
     const store = await openCredentialStore(io, env, rest);
     const manager = new SessionManager({ api, store, nodeOrigin: target });
-    const session = await manager.restore();
-    if (session === undefined) {
+    const outcome = await manager.restoreDetailed();
+    if (outcome.status === 'signed_out') {
       io.stderr(`Not signed in on ${target}. Run \`patches login\`.\n`);
+      return 1;
+    }
+    if (outcome.status === 'storage_error' || outcome.status === 'service_error') {
+      reportAuthError(io, outcome.error, target);
       return 1;
     }
 

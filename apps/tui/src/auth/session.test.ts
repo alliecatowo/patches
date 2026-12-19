@@ -3,7 +3,11 @@ import type { Actor, Session } from '../api/wire/types.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { getAmbientAccessToken, setAmbientAccessToken } from '../api/ambient-token.js';
-import { MemoryCredentialStore } from './credential-store.js';
+import {
+  CredentialStorePermissionError,
+  MemoryCredentialStore,
+  type StoredCredential,
+} from './credential-store.js';
 import { SessionExpiredError, SessionManager, type SessionAuthApi } from './session.js';
 import { makeActor, makeSession } from '../test/wire-fixtures.js';
 
@@ -460,5 +464,235 @@ describe('SessionManager refresh single-flight', () => {
     await manager.ensureAccessToken();
     await manager.ensureAccessToken();
     expect(refreshSession).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('SessionManager durable persistence and restoreDetailed', () => {
+  function slowStore(): {
+    store: MemoryCredentialStore;
+    finishWrite: () => void;
+    writesCompleted: () => number;
+  } {
+    const store = new MemoryCredentialStore();
+    let release: () => void = () => undefined;
+    let completed = 0;
+    const originalSet = store.set.bind(store);
+    store.set = async (credential: StoredCredential): Promise<void> => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await originalSet(credential);
+      completed += 1;
+    };
+    return {
+      store,
+      finishWrite: () => release(),
+      writesCompleted: () => completed,
+    };
+  }
+
+  it('awaits credential persistence before register, login, recovery login, ssh login, and restore return', async () => {
+    // register
+    {
+      const { store, finishWrite, writesCompleted } = slowStore();
+      const manager = new SessionManager({ api: fakeApi(), store, nodeOrigin: NODE });
+      let settled = false;
+      const promise = manager
+        .register({
+          email: '',
+          handle: 'alice',
+          displayName: 'Alice',
+          password: 'pw',
+          inviteCode: '',
+          clientRequestId: 'req-1',
+          sshPublicKey: '',
+          privacyNoticeVersionAcknowledged: 0,
+        })
+        .then(() => {
+          settled = true;
+        });
+      await vi.waitFor(() => expect(settled).toBe(false));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+      expect(writesCompleted()).toBe(0);
+      finishWrite();
+      await promise;
+      expect(settled).toBe(true);
+      expect(writesCompleted()).toBe(1);
+    }
+
+    // loginWithPassword
+    {
+      const { store, finishWrite, writesCompleted } = slowStore();
+      const manager = new SessionManager({ api: fakeApi(), store, nodeOrigin: NODE });
+      let settled = false;
+      const promise = manager.loginWithPassword('alice', 'pw').then(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+      finishWrite();
+      await promise;
+      expect(writesCompleted()).toBe(1);
+    }
+
+    // loginWithRecoveryCode
+    {
+      const { store, finishWrite, writesCompleted } = slowStore();
+      const manager = new SessionManager({ api: fakeApi(), store, nodeOrigin: NODE });
+      let settled = false;
+      const promise = manager.loginWithRecoveryCode('alice', 'CODE-1').then(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+      finishWrite();
+      await promise;
+      expect(writesCompleted()).toBe(1);
+    }
+
+    // applySshLoginResult
+    {
+      const { store, finishWrite, writesCompleted } = slowStore();
+      const manager = new SessionManager({ api: fakeApi(), store, nodeOrigin: NODE });
+      let settled = false;
+      const promise = manager
+        .applySshLoginResult({
+          session: session(),
+          $typeName: 'patches.v1.CompleteSshLoginResponse',
+        })
+        .then(() => {
+          settled = true;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+      finishWrite();
+      await promise;
+      expect(writesCompleted()).toBe(1);
+    }
+
+    // restore (rotated token durability)
+    {
+      const baseStore = new MemoryCredentialStore();
+      await baseStore.set({
+        nodeOrigin: NODE,
+        userId: 'user-1',
+        actorHandle: 'alice',
+        refreshToken: 'old-refresh',
+        refreshExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      let release: () => void = () => undefined;
+      let writtenToken = '';
+      const originalSet = baseStore.set.bind(baseStore);
+      baseStore.set = async (credential: StoredCredential): Promise<void> => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        await originalSet(credential);
+        writtenToken = credential.refreshToken;
+      };
+      const manager = new SessionManager({
+        api: fakeApi({
+          refreshSession: vi.fn().mockResolvedValue({
+            session: session({ refreshToken: 'rotated-refresh' }),
+          }),
+        }),
+        store: baseStore,
+        nodeOrigin: NODE,
+      });
+      let settled = false;
+      const promise = manager.restore().then(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+      release();
+      await promise;
+      expect(writtenToken).toBe('rotated-refresh');
+    }
+  });
+
+  it('propagates CredentialStorePermissionError on login/register instead of claiming success', async () => {
+    const store = new MemoryCredentialStore();
+    const permissionError = new CredentialStorePermissionError(
+      'write',
+      '/tmp/credentials.json',
+      'EACCES',
+    );
+    store.set = () => Promise.reject(permissionError);
+    const manager = new SessionManager({ api: fakeApi(), store, nodeOrigin: NODE });
+
+    await expect(manager.loginWithPassword('alice', 'hunter2')).rejects.toBe(permissionError);
+    expect(manager.session).toBeUndefined();
+  });
+
+  it('restoreDetailed distinguishes signed_out, storage_error, and service_error while preserving credentials on service_error', async () => {
+    const emptyStore = new MemoryCredentialStore();
+    const emptyManager = new SessionManager({
+      api: fakeApi(),
+      store: emptyStore,
+      nodeOrigin: NODE,
+    });
+    await expect(emptyManager.restoreDetailed()).resolves.toEqual({ status: 'signed_out' });
+
+    const deniedStore = new MemoryCredentialStore();
+    const permissionError = new CredentialStorePermissionError(
+      'read',
+      '/tmp/credentials.json',
+      'EACCES',
+    );
+    deniedStore.get = () => Promise.reject(permissionError);
+    const deniedManager = new SessionManager({
+      api: fakeApi(),
+      store: deniedStore,
+      nodeOrigin: NODE,
+    });
+    await expect(deniedManager.restoreDetailed()).resolves.toEqual({
+      status: 'storage_error',
+      error: permissionError,
+    });
+
+    const credential: StoredCredential = {
+      nodeOrigin: NODE,
+      userId: 'user-1',
+      actorHandle: 'alice',
+      refreshToken: 'kept-refresh',
+      refreshExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const unreachableStore = new MemoryCredentialStore();
+    await unreachableStore.set(credential);
+    const unavailableError = Object.assign(new Error('connect ECONNREFUSED'), { code: 14 });
+    const unreachableManager = new SessionManager({
+      api: fakeApi({ refreshSession: vi.fn().mockRejectedValue(unavailableError) }),
+      store: unreachableStore,
+      nodeOrigin: NODE,
+    });
+    await expect(unreachableManager.restoreDetailed()).resolves.toEqual({
+      status: 'service_error',
+      error: unavailableError,
+    });
+    await expect(unreachableStore.get(NODE, 'user-1')).resolves.toEqual(credential);
+
+    const rejectedStore = new MemoryCredentialStore();
+    await rejectedStore.set(credential);
+    const unauthManager = new SessionManager({
+      api: fakeApi({
+        refreshSession: vi
+          .fn()
+          .mockRejectedValue(Object.assign(new Error('revoked'), { code: 16 })),
+      }),
+      store: rejectedStore,
+      nodeOrigin: NODE,
+    });
+    await expect(unauthManager.restoreDetailed()).resolves.toEqual({ status: 'signed_out' });
+
+    const permDeniedManager = new SessionManager({
+      api: fakeApi({
+        refreshSession: vi.fn().mockRejectedValue(Object.assign(new Error('denied'), { code: 7 })),
+      }),
+      store: rejectedStore,
+      nodeOrigin: NODE,
+    });
+    await expect(permDeniedManager.restoreDetailed()).resolves.toEqual({ status: 'signed_out' });
   });
 });

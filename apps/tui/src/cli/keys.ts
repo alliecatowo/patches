@@ -10,7 +10,12 @@ import {
   type EnrollmentCandidate,
 } from '../auth/ssh-enroll.js';
 import { selectIdentity } from '../auth/ssh-login.js';
-import { createApi, openCredentialStore, reportAuthError } from './auth-shared.js';
+import {
+  createApi,
+  openCredentialStore,
+  reportAuthError,
+  stripSharedAuthFlags,
+} from './auth-shared.js';
 import type { CliIo } from './io.js';
 
 const USAGE = `Usage: patches keys <add|list|remove|password> [options]
@@ -47,7 +52,7 @@ export interface KeysDeps {
 }
 
 export async function runKeys(rest: readonly string[], deps: KeysDeps): Promise<number> {
-  const [sub, ...rem] = rest;
+  const [sub, ...rem] = stripSharedAuthFlags(rest);
   if (sub === '-h' || sub === '--help') {
     deps.io.stdout(USAGE);
     return 0;
@@ -56,15 +61,19 @@ export async function runKeys(rest: readonly string[], deps: KeysDeps): Promise<
     deps.io.stderr(`A subcommand is required.\n\n${USAGE}`);
     return 1;
   }
-  if (sub === 'add') return runKeysAdd(rem, deps);
-  if (sub === 'list') return runKeysList(rem, deps);
-  if (sub === 'remove') return runKeysRemove(rem, deps);
-  if (sub === 'password') return runKeysPassword(rem, deps);
+  if (sub === 'add') return runKeysAdd(rem, deps, rest);
+  if (sub === 'list') return runKeysList(rem, deps, rest);
+  if (sub === 'remove') return runKeysRemove(rem, deps, rest);
+  if (sub === 'password') return runKeysPassword(rem, deps, rest);
   deps.io.stderr(`Unknown keys subcommand: ${sub}\n\n${USAGE}`);
   return 1;
 }
 
-async function runKeysPassword(rest: readonly string[], deps: KeysDeps): Promise<number> {
+async function runKeysPassword(
+  rest: readonly string[],
+  deps: KeysDeps,
+  rawRest: readonly string[],
+): Promise<number> {
   const { io } = deps;
   if (rest.length > 0) {
     io.stderr('keys password does not accept options.\n');
@@ -74,11 +83,8 @@ async function runKeysPassword(rest: readonly string[], deps: KeysDeps): Promise
     io.stderr('Changing a password requires an interactive terminal.\n');
     return 1;
   }
-  const session = await currentAccessToken(deps, rest);
-  if ('error' in session) {
-    io.stderr(`${session.error}\n`);
-    return 1;
-  }
+  const session = await currentAccessToken(deps, rawRest);
+  if (session === undefined) return 1;
   try {
     const currentPassword = await io.promptPassword('current password: ');
     const newPassword = await io.promptPassword('new password: ');
@@ -98,27 +104,34 @@ async function runKeysPassword(rest: readonly string[], deps: KeysDeps): Promise
   }
 }
 
-/** Opens the session manager and resolves an access token, or explains why not. */
+/** Opens the session manager and resolves an access token, reporting why if it cannot. */
 async function currentAccessToken(
   deps: KeysDeps,
-  rest: readonly string[],
+  rawRest: readonly string[],
 ): Promise<
-  { api: ReturnType<typeof createApi>; accessToken: string; close: () => void } | { error: string }
+  { api: ReturnType<typeof createApi>; accessToken: string; close: () => void } | undefined
 > {
   const api = createApi(deps.target, deps.insecure);
-  const store = await openCredentialStore(deps.io, deps.env, rest);
-  const manager = new SessionManager({ api, store, nodeOrigin: deps.target });
-  const session = await manager.restore();
-  if (session === undefined) {
-    api.close();
-    return { error: `Not signed in on ${deps.target}. Run \`patches login\`.` };
-  }
   try {
+    const store = await openCredentialStore(deps.io, deps.env, rawRest);
+    const manager = new SessionManager({ api, store, nodeOrigin: deps.target });
+    const outcome = await manager.restoreDetailed();
+    if (outcome.status === 'signed_out') {
+      api.close();
+      deps.io.stderr(`Not signed in on ${deps.target}. Run \`patches login\`.\n`);
+      return undefined;
+    }
+    if (outcome.status === 'storage_error' || outcome.status === 'service_error') {
+      api.close();
+      reportAuthError(deps.io, outcome.error, deps.target);
+      return undefined;
+    }
     const accessToken = await manager.ensureAccessToken();
     return { api, accessToken, close: () => api.close() };
   } catch (error) {
     api.close();
-    return { error: error instanceof Error ? error.message : String(error) };
+    reportAuthError(deps.io, error, deps.target);
+    return undefined;
   }
 }
 
@@ -163,7 +176,11 @@ function parseAddFlags(rest: readonly string[]): AddFlags | { error: string } {
   return flags;
 }
 
-async function runKeysAdd(rest: readonly string[], deps: KeysDeps): Promise<number> {
+async function runKeysAdd(
+  rest: readonly string[],
+  deps: KeysDeps,
+  rawRest: readonly string[],
+): Promise<number> {
   const { io, env } = deps;
   const parsed = parseAddFlags(rest);
   if ('error' in parsed) {
@@ -181,11 +198,8 @@ async function runKeysAdd(rest: readonly string[], deps: KeysDeps): Promise<numb
     return 1;
   }
 
-  const session = await currentAccessToken(deps, rest);
-  if ('error' in session) {
-    io.stderr(`${session.error}\n`);
-    return 1;
-  }
+  const session = await currentAccessToken(deps, rawRest);
+  if (session === undefined) return 1;
 
   try {
     let candidates: EnrollmentCandidate[];
@@ -248,13 +262,14 @@ async function runKeysAdd(rest: readonly string[], deps: KeysDeps): Promise<numb
   }
 }
 
-async function runKeysList(rest: readonly string[], deps: KeysDeps): Promise<number> {
+async function runKeysList(
+  _rest: readonly string[],
+  deps: KeysDeps,
+  rawRest: readonly string[],
+): Promise<number> {
   const { io } = deps;
-  const session = await currentAccessToken(deps, rest);
-  if ('error' in session) {
-    io.stderr(`${session.error}\n`);
-    return 1;
-  }
+  const session = await currentAccessToken(deps, rawRest);
+  if (session === undefined) return 1;
   try {
     const { credentials } = await session.api.listCredentials(session.accessToken);
     if (credentials.length === 0) {
@@ -278,7 +293,11 @@ function describeCredentialRow(credential: Credential): string {
   return `${credential.type}  ${label}${identifier}  since ${createdAt?.toISOString() ?? 'unknown'}  id:${credential.id}`;
 }
 
-async function runKeysRemove(rest: readonly string[], deps: KeysDeps): Promise<number> {
+async function runKeysRemove(
+  rest: readonly string[],
+  deps: KeysDeps,
+  rawRest: readonly string[],
+): Promise<number> {
   const { io } = deps;
   const [target] = rest;
   if (target === undefined || target.startsWith('-')) {
@@ -286,11 +305,8 @@ async function runKeysRemove(rest: readonly string[], deps: KeysDeps): Promise<n
     return 1;
   }
 
-  const session = await currentAccessToken(deps, rest);
-  if ('error' in session) {
-    io.stderr(`${session.error}\n`);
-    return 1;
-  }
+  const session = await currentAccessToken(deps, rawRest);
+  if (session === undefined) return 1;
   try {
     const { credentials } = await session.api.listCredentials(session.accessToken);
     // `identifier` is empty for a PASSWORD credential (spec §165 — a password has no

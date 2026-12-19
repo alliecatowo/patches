@@ -1,6 +1,10 @@
 import { PatchesApi } from '../api/client.js';
 import { describeGrpcError } from '../api/errors.js';
-import { createDefaultCredentialStore, type CredentialStore } from '../auth/credential-store.js';
+import {
+  createDefaultCredentialStore,
+  isCredentialStoreError,
+  type CredentialStore,
+} from '../auth/credential-store.js';
 import { SessionManager } from '../auth/session.js';
 import {
   formatOpenSshPublicKey,
@@ -11,14 +15,17 @@ import {
   type SelectableIdentity,
 } from '../auth/ssh-login.js';
 import { sshAuthSock } from '../auth/ssh-agent.js';
+import { ALLOW_INSECURE_CREDENTIAL_FILE_FLAG, stripSharedAuthFlags } from './args.js';
 import type { CliIo } from './io.js';
+
+export { ALLOW_INSECURE_CREDENTIAL_FILE_FLAG, stripSharedAuthFlags };
 
 /** `--allow-insecure-credential-file` / `PATCHES_ALLOW_INSECURE_CREDENTIAL_FILE=1` (spec §37). */
 export function isAllowInsecureCredentialFile(
   rest: readonly string[],
   env: NodeJS.ProcessEnv,
 ): boolean {
-  if (rest.includes('--allow-insecure-credential-file')) return true;
+  if (rest.includes(ALLOW_INSECURE_CREDENTIAL_FILE_FLAG)) return true;
   const value = env.PATCHES_ALLOW_INSECURE_CREDENTIAL_FILE;
   return value !== undefined && value.trim() === '1';
 }
@@ -30,8 +37,9 @@ export async function openCredentialStore(
 ): Promise<CredentialStore> {
   return createDefaultCredentialStore({
     allowInsecureFile: isAllowInsecureCredentialFile(rest, env),
+    env,
     warn: (message) => {
-      io.stderr(message);
+      io.stderr(message.endsWith('\n') ? message : `${message}\n`);
     },
   });
 }
@@ -56,6 +64,11 @@ export function reportAuthError(
   target: string,
   context?: 'credentials',
 ): void {
+  if (isCredentialStoreError(error)) {
+    const firstLine = error.message.split('\n')[0]?.trim() ?? error.message;
+    io.stderr(`${firstLine}\n`);
+    return;
+  }
   const friendly = describeGrpcError(error, target, { context });
   io.stderr(`${friendly.title}\n`);
   if (friendly.hint !== '') io.stderr(`${friendly.hint}\n`);
