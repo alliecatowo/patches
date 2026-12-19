@@ -331,7 +331,8 @@ build` step already replays `build-test`'s turbo cache via `cache-scope`, so sco
 would save little). `eslint`/`prettier` (`quality`'s `pnpm lint`/`pnpm format:check`
 steps) stay full-repo — neither has native git-diff-aware filtering wired up here. One
 exception (#710): a scoped run whose changed files are all `*.md` skips `pnpm lint`,
-including the full `turbo run build` it starts with. The build cannot be narrowed while
+including the full `turbo run build` it starts with, and runs `pnpm site:build` instead
+because the docs site renders `docs/*.md`. The build cannot be narrowed while
 `eslint .` covers the whole repo, since type-aware rules read sibling packages' `dist/`.
 
 **Labels (#731).** Only `full-ci` starts a new CI suite. Adding any other label still

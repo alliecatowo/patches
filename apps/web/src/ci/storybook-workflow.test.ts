@@ -144,3 +144,13 @@ describe('ci.yml unrelated labels (#731)', () => {
     expect(text).toContain(`(${ignored}) && format('-label-{0}', github.run_id) || ''`);
   });
 });
+
+describe('ci.yml Markdown-only PRs (#710)', () => {
+  it('skips the lint build but still builds the docs site', () => {
+    const text = ci.join('\n');
+    expect(text).toContain("- run: pnpm lint\n        if: needs.plan.outputs.docs-only != 'true'");
+    expect(text).toContain(
+      "if: needs.plan.outputs.docs-only == 'true'\n        run: pnpm site:build",
+    );
+  });
+});

@@ -125,6 +125,11 @@ jobs:
       # narrowed without narrowing the lint. A Markdown-only PR skips both.
       - run: pnpm lint
         if: needs.plan.outputs.docs-only != 'true'
+      # That full build also built the VitePress site, which renders docs/*.md and can fail
+      # on them. Keep that check, uncached: turbo's inputs for site#build do not cover docs/.
+      - name: Build the docs site (Markdown-only change)
+        if: needs.plan.outputs.docs-only == 'true'
+        run: pnpm site:build
       - name: Lint changed files uncached
         run: pnpm lint:changed
       - name: Typecheck (affected workspaces + dependents, or full on main/full-ci)
