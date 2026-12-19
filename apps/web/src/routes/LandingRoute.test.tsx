@@ -126,7 +126,7 @@ describe('LandingRoute', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('copies the install command', async () => {
+  it('copies the install command and announces status to screen readers', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     renderLanding();
@@ -134,10 +134,11 @@ describe('LandingRoute', () => {
     expect(writeText).toHaveBeenCalledWith(TUI_INSTALL_COMMAND);
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent('Install command copied.');
     });
   });
 
-  it('submits the invite request trimmed and then thanks the visitor', async () => {
+  it('submits the invite request trimmed, thanks the visitor, and focuses the confirmation', async () => {
     mockRequestInvite.mockResolvedValue({});
     renderLanding();
     fireEvent.change(screen.getByLabelText('Email'), { target: { value: ' me@example.test ' } });
@@ -151,14 +152,22 @@ describe('LandingRoute', () => {
         message: 'terminal person',
       });
     });
-    expect(await screen.findByText(/your request is saved/i)).toBeInTheDocument();
+    const thanks = await screen.findByText(/your request is saved/i);
+    expect(thanks).toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(thanks));
   });
 
-  it('explains a rate-limited invite request', async () => {
+  it('explains a rate-limited invite request, links the email input, and focuses the alert', async () => {
     mockRequestInvite.mockRejectedValue({ code: 8 });
     renderLanding();
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'me@example.test' } });
+    const emailInput = screen.getByLabelText('Email');
+    fireEvent.change(emailInput, { target: { value: 'me@example.test' } });
     fireEvent.click(screen.getByRole('button', { name: 'Request an invite' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/too many requests/i);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/too many requests/i);
+    expect(alert).toHaveAttribute('id', 'invite-error');
+    expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+    expect(emailInput).toHaveAttribute('aria-describedby', 'invite-error');
+    await waitFor(() => expect(document.activeElement).toBe(alert));
   });
 });

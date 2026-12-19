@@ -106,7 +106,28 @@ describe('OidcLoginButton (P15-006)', () => {
     await screen.findByText('ABCD-1234');
 
     await advance(5_000);
-    expect(await screen.findByText(/expired/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /sign in with gitlab/i })).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/expired/i);
+    const trigger = screen.getByRole('button', { name: /sign in with gitlab/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('focuses the status panel on start and restores trigger focus on Cancel', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockBeginOidcLogin.mockResolvedValue(BEGIN_RESPONSE);
+    mockPollOidcLogin.mockResolvedValue({ status: OidcLoginStatus.PENDING });
+
+    renderButton();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(screen.getByRole('button', { name: /sign in with gitlab/i }));
+
+    const statusPanel = await screen.findByRole('status');
+    expect(statusPanel).toHaveTextContent('ABCD-1234');
+    expect(document.activeElement).toBe(statusPanel);
+
+    fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
+    const trigger = screen.getByRole('button', { name: /sign in with gitlab/i });
+    expect(trigger).toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
   });
 });

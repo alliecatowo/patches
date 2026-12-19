@@ -1,7 +1,14 @@
 .wrap {
+  width: 100%;
   max-width: 360px;
   margin: 3rem auto;
   padding: 0 1rem;
+}
+
+@media (max-width: 720px) {
+  .wrap {
+    margin: 1.5rem auto;
+  }
 }
 
 .wrap h1 {
@@ -31,6 +38,7 @@
 
 .submit {
   width: 100%;
+  min-height: 44px;
   padding: 0.6rem;
   background: var(--accent);
   color: var(--accent-fg);
@@ -41,6 +49,51 @@
 
 .submit:disabled {
   opacity: 0.6;
+}
+
+.altAuthGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-top: 0.75rem;
+}
+
+.secondaryButton {
+  width: 100%;
+  min-height: 44px;
+  padding: 0.55rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font-weight: 500;
+  text-align: center;
+}
+
+.secondaryButton:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.secondaryButton:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.secondaryButtonInline {
+  width: auto;
+  margin-top: 0.5rem;
+}
+
+.deviceCodePanel {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  overflow-wrap: anywhere;
+}
+
+.deviceCodePanel p {
+  margin: 0 0 0.5rem;
 }
 
 .switchLink {
@@ -63,6 +116,7 @@
   color: var(--danger);
   font-size: 0.85rem;
   margin-bottom: 0.75rem;
+  scroll-margin-top: 4.5rem;
 }
 
 .helpText {

@@ -1,7 +1,7 @@
 import { describeError } from '@patches/client';
 import { PasswordAuthMode } from '@patches/proto/es';
 import { useQuery } from '@tanstack/react-query';
-import { useState, type ChangeEvent, type FormEvent, type JSX } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type JSX } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { api, establishSession } from '../api/client.js';
@@ -40,6 +40,7 @@ export function RegisterRoute(): JSX.Element {
   const [inviteTouched, setInviteTouched] = useState(linkedInvite.length > 0);
   const inviteError = inviteTouched ? validateInviteCode(form.inviteCode) : null;
   const [noticeAcknowledged, setNoticeAcknowledged] = useState(false);
+  const errorRef = useRef<HTMLParagraphElement>(null);
 
   const policyQuery = useQuery({
     queryKey: ['node-policy'],
@@ -96,6 +97,12 @@ export function RegisterRoute(): JSX.Element {
     },
   });
 
+  useEffect(() => {
+    if (mutation.isError) {
+      errorRef.current?.focus();
+    }
+  }, [mutation.isError, mutation.error, mutation.submittedAt]);
+
   const set = (key: keyof typeof form) => (event: ChangeEvent<HTMLInputElement>) =>
     setForm((f) => ({ ...f, [key]: event.target.value }));
 
@@ -104,11 +111,24 @@ export function RegisterRoute(): JSX.Element {
     mutation.mutate();
   };
 
+  const inviteValidationError = validateInviteCode(form.inviteCode);
+  const submitDisabledReason = passwordAuthOff
+    ? null
+    : inviteValidationError !== null && !noticeAcknowledged
+      ? 'Enter a valid invite code and acknowledge the privacy notice to create an account.'
+      : inviteValidationError !== null
+        ? 'Enter a valid invite code to create an account.'
+        : !noticeAcknowledged
+          ? 'Acknowledge the privacy notice above to create an account.'
+          : null;
+
   return (
     <div className={styles['wrap']}>
       <h1>Register</h1>
       {mutation.isError ? (
-        <p className={styles['error']}>{describeError(mutation.error).message}</p>
+        <p id="reg-error" ref={errorRef} tabIndex={-1} role="alert" className={styles['error']}>
+          {describeError(mutation.error).message}
+        </p>
       ) : null}
       <form onSubmit={onSubmit}>
         <div className={styles['field']}>
@@ -204,15 +224,21 @@ export function RegisterRoute(): JSX.Element {
         <button
           type="submit"
           className={styles['submit']}
+          aria-describedby={submitDisabledReason !== null ? 'reg-submit-hint' : undefined}
           disabled={
             mutation.isPending ||
             !noticeAcknowledged ||
             passwordAuthOff ||
-            validateInviteCode(form.inviteCode) !== null
+            inviteValidationError !== null
           }
         >
           {mutation.isPending ? 'Creating account…' : 'Create account'}
         </button>
+        {submitDisabledReason !== null ? (
+          <p id="reg-submit-hint" className={styles['helpText']}>
+            {submitDisabledReason}
+          </p>
+        ) : null}
       </form>
       <p className={styles['switchLink']}>
         Already have an account? <Link to="/login">Sign in</Link>

@@ -1,7 +1,7 @@
 import { describeError } from '@patches/client';
 import { startAuthentication } from '@simplewebauthn/browser';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
-import type { JSX } from 'react';
+import { useEffect, useRef, type JSX } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { api, establishSession } from '../api/client.js';
@@ -18,6 +18,7 @@ import styles from '../routes/AuthForm.module.css';
 export function PasskeyLoginButton(): JSX.Element {
   const navigate = useNavigate();
   const location = useLocation();
+  const errorRef = useRef<HTMLParagraphElement>(null);
 
   // B-164: the WebAuthn ceremony itself (`startAuthentication`) isn't cancellable from
   // here, but unmounting mid-flight (navigating away while the passkey prompt is up) must
@@ -42,14 +43,25 @@ export function PasskeyLoginButton(): JSX.Element {
     },
   });
 
+  useEffect(() => {
+    if (mutation.isError) {
+      errorRef.current?.focus();
+    }
+  }, [mutation.isError, mutation.error, mutation.submittedAt]);
+
   return (
     <div>
       {mutation.isError ? (
-        <p className={styles['error']}>
+        <p ref={errorRef} tabIndex={-1} role="alert" className={styles['error']}>
           {describeError(mutation.error, { context: 'credentials' }).message}
         </p>
       ) : null}
-      <button type="button" onClick={() => mutation.mutate()} disabled={mutation.isPending}>
+      <button
+        type="button"
+        className={styles['secondaryButton']}
+        onClick={() => mutation.mutate()}
+        disabled={mutation.isPending}
+      >
         {mutation.isPending ? 'Waiting for your passkey…' : 'Sign in with a passkey'}
       </button>
     </div>

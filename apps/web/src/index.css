@@ -271,6 +271,11 @@ button {
   background: none;
 }
 
+:where(a, button, input, textarea, select, [tabindex]:not([tabindex='-1'])):focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--focus-ring-color, var(--accent));
+  outline-offset: 2px;
+}
+
 code,
 kbd,
 .mono {

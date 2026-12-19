@@ -20,8 +20,9 @@ function getHeaderTitle(pathname: string): { title: string; showBack: boolean } 
   if (pathname.startsWith('/settings')) return { title: 'Settings', showBack: true };
   if (pathname === '/moderation/log') return { title: 'Mod Log', showBack: true };
   if (pathname === '/appeals') return { title: 'Appeals', showBack: true };
-  if (pathname === '/login') return { title: 'Sign In', showBack: true };
+  if (pathname === '/login') return { title: 'Sign in', showBack: true };
   if (pathname === '/register') return { title: 'Register', showBack: true };
+  if (pathname === '/reset-password') return { title: 'Reset password', showBack: true };
   return { title: 'patches', showBack: false };
 }
 
@@ -36,6 +37,15 @@ export function HeaderBar({ onOpenProfileMenu }: HeaderBarProps = {}): JSX.Eleme
 
   const { title, showBack } = getHeaderTitle(location.pathname);
 
+  const handleBack = (): void => {
+    const historyState = window.history.state as { idx?: unknown } | null;
+    if (typeof historyState?.idx === 'number' && historyState.idx > 0) {
+      void navigate(-1);
+    } else {
+      void navigate('/');
+    }
+  };
+
   return (
     <header className={styles['headerBar']}>
       <div className={styles['left']}>
@@ -43,7 +53,7 @@ export function HeaderBar({ onOpenProfileMenu }: HeaderBarProps = {}): JSX.Eleme
           <button
             type="button"
             className={styles['backButton']}
-            onClick={() => navigate(-1)}
+            onClick={handleBack}
             aria-label="Go back"
           >
             <ChevronLeftIcon size={22} />
@@ -101,7 +111,7 @@ export function HeaderBar({ onOpenProfileMenu }: HeaderBarProps = {}): JSX.Eleme
               )}
             </Link>
           )
-        ) : (
+        ) : location.pathname === '/login' ? null : (
           <Link to="/login" className={styles['signInButton']}>
             Sign in
           </Link>
