@@ -6,6 +6,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { api, establishSession } from '../api/client.js';
 import { useAbortableMutation } from '../hooks/useAbortableMutation.js';
+import { DmPrivacyStatement } from '../components/DmNotice.js';
 import styles from './AuthForm.module.css';
 
 /** Same bounds the server applies to an opaque code (`opaqueCodeSchema`), plus the URL-safe
@@ -202,8 +203,7 @@ export function RegisterRoute(): JSX.Element {
             {policy?.privacyNoticeSummary || 'This server has not published a privacy notice.'}
           </p>
           <p style={{ fontSize: '0.85rem', color: 'var(--fg-muted)' }}>
-            Direct messages are <strong>end-to-end encrypted</strong>. This node cannot read them,
-            but it can see who you message and when.
+            <DmPrivacyStatement />
           </p>
           {policy?.privacyNoticeUrl ? (
             <p>

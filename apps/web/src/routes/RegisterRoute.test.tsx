@@ -93,3 +93,14 @@ describe('RegisterRoute invite links', () => {
     await waitFor(() => expect(document.activeElement).toBe(alert));
   });
 });
+
+describe('RegisterRoute DM disclosure (#178)', () => {
+  it('promises encryption only where the node offers DMs, and states the metadata limit', () => {
+    renderAt('/register');
+    const statement = screen.getByText(/Where this node offers direct messages/);
+    expect(statement).toHaveTextContent(
+      'Where this node offers direct messages, they are end-to-end encrypted: this node cannot read them, but it can see who you message and when. There is no unencrypted fallback.',
+    );
+    expect(statement).not.toHaveTextContent(/server-visible|operators can read|private/i);
+  });
+});

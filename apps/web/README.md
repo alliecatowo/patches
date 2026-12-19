@@ -14,9 +14,9 @@ gRPC/Connect edge — no separate backend of its own.
   applied optimistically to the post's own counters only — it never reorders or refetches the
   list around it (Amendment B §194).
 - Only one reaction exists: the like. There is no upvote/downvote/score anywhere.
-- `/messages` and `/messages/:id` always show the mandatory disclosure — "Not end-to-end
-  encrypted — this node's operators can read these messages." (`src/components/DmNotice.tsx`,
-  Amendment B §183.1). No copy anywhere calls DMs encrypted, secure, or private.
+- Direct messages are `E2EE_V1`-only (ADR 0030, ADR 0039). Threads render the wire-derived
+  disclosure; registration and `/settings/privacy` use `DmPrivacyStatement`
+  (`src/components/DmNotice.tsx`), which does not promise that a node offers DMs.
 - A profile's nameplate (colour/gradient/glyph) and Page "wall" are cosmetic only — they never
   gate what's clickable or visible (Amendment B §184.3).
 - User content is never rendered via `dangerouslySetInnerHTML`. Post bodies and profile bios
