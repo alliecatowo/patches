@@ -23,6 +23,8 @@ export const UNKNOWN_PEER_LABEL = 'unknown account';
 export function resolvePeerLabel(label: string, members: readonly LabelledMember[]): string {
   if (!label.startsWith('@')) return label;
   const id = label.slice(1);
+  // Members not loaded yet (or the fetch failed): that is not an unknown account.
+  if (members.length === 0) return `peer ${id.slice(-8)}`;
   const actor = members.find((member) => member.actor?.id === id)?.actor;
   if (actor === null || actor === undefined || actor.handle === '') {
     // The id's tail keeps two unresolved senders apart (its head is a shared timestamp).

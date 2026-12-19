@@ -871,7 +871,7 @@ export class E2eeSessionRuntime {
         senderLabel,
         body: payload.body ?? '',
         sentByViewer,
-        ...(atMs === undefined ? {} : { atMs }),
+        ...(atMs === undefined || atMs <= 0 ? {} : { atMs }),
       };
     }
     // History transfer: display-only provenance, parsed and labeled, never fed back

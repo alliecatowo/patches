@@ -160,11 +160,18 @@ export function mergeOwnMessages<
   Row extends { readonly id: string; readonly atMs?: number | undefined },
 >(own: readonly OwnMessageRecord[], drained: readonly Row[]): readonly (Row | InboxMessageRow)[] {
   const seen = new Set(drained.map((row) => row.id));
-  const pending = own.filter((record) => !seen.has(ownMessageRowId(record.clientMessageId)));
+  const pending = own
+    .filter((record) => !seen.has(ownMessageRowId(record.clientMessageId)))
+    .sort((left, right) => left.sentAtMs - right.sentAtMs);
+  // Per drained row: the time of the first timed row at or after it.
+  const boundaries: (number | undefined)[] = [];
+  for (let index = drained.length - 1; index >= 0; index -= 1) {
+    boundaries[index] = drained[index]?.atMs ?? boundaries[index + 1];
+  }
   const merged: (Row | InboxMessageRow)[] = [];
   let next = 0;
   drained.forEach((row, index) => {
-    const boundary = drained.slice(index).find((later) => later.atMs !== undefined)?.atMs;
+    const boundary = boundaries[index];
     for (;;) {
       const record = pending[next];
       if (record === undefined || (boundary !== undefined && record.sentAtMs > boundary)) break;

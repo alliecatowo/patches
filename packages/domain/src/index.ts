@@ -57,7 +57,7 @@ export {
 
 export { resolvePeerLabel, UNKNOWN_PEER_LABEL } from './peer-label.js';
 export type { LabelledMember } from './peer-label.js';
-export { daySeparators, formatMessageDay, formatMessageTime } from './message-time.js';
+export { daySeparators, formatMessageDay, formatMessageTime, orderByTime } from './message-time.js';
 export { containsUnsafeBytes, sanitizeText, utf8ByteLength } from './sanitize.js';
 export type { SanitizeTextOptions } from './sanitize.js';
 

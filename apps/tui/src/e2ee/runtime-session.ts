@@ -1129,7 +1129,7 @@ export class E2eeSessionRuntime {
           senderLabel,
           body: payload.body ?? '',
           sentByViewer,
-          ...(atMs === undefined ? {} : { atMs }),
+          ...(atMs === undefined || atMs <= 0 ? {} : { atMs }),
         },
         control: undefined,
       };

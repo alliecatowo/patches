@@ -35,3 +35,16 @@ export function daySeparators(
   }
   return separators;
 }
+
+/**
+ * Puts timed rows in time order, for threads that append as they drain: a message the node
+ * received earlier can arrive after a newer own row. Untimed rows keep their position.
+ */
+export function orderByTime<Row extends { readonly atMs?: number | undefined }>(
+  rows: readonly Row[],
+): readonly Row[] {
+  const timed = rows.filter((row) => row.atMs !== undefined);
+  timed.sort((left, right) => (left.atMs ?? 0) - (right.atMs ?? 0));
+  let next = 0;
+  return rows.map((row) => (row.atMs === undefined ? row : (timed[next++] ?? row)));
+}

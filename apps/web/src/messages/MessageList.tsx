@@ -2,6 +2,7 @@ import {
   daySeparators,
   formatMessageDay,
   formatMessageTime,
+  orderByTime,
   resolvePeerLabel,
   type LabelledMember,
 } from '@patches/domain';
@@ -95,10 +96,14 @@ export function MessageList({
     if (el !== null) el.scrollTop = el.scrollHeight;
   }, []);
 
-  const separators = daySeparators(
-    rows.map((row) => ({ id: row.id, atMs: row.kind === 'message' ? row.atMs : undefined })),
+  const timedRows = orderByTime(
+    rows.map((row) => ({ id: row.id, row, atMs: row.kind === 'message' ? row.atMs : undefined })),
   );
-  const groups = groupRows(rows, separators);
+  const separators = daySeparators(timedRows);
+  const groups = groupRows(
+    timedRows.map((entry) => entry.row),
+    separators,
+  );
   const dividerIndex =
     unreadSnapshot !== undefined && unreadSnapshot > 0
       ? Math.max(0, groups.length - unreadSnapshot)

@@ -7,6 +7,7 @@ import {
   resolvePeerLabel,
   daySeparators,
   formatMessageTime,
+  orderByTime,
   type ConversationSecurityMode as DomainConversationSecurityMode,
 } from '@patches/domain';
 import { CONVERSATION_SECURITY_MODE, E2EE_GROUP_CHANGE_KIND } from '../api/wire/enums.js';
@@ -744,9 +745,14 @@ export function MessagesScreen({
   const peerId = peerActorIdOf(selectedConversation, viewerActorId);
   const peerLabel = (label: string): string =>
     resolvePeerLabel(label, selectedConversation?.members ?? []);
-  const separators = daySeparators(
-    e2eeRows.map((row) => ({ id: row.id, atMs: row.kind === 'message' ? row.atMs : undefined })),
+  const timedRows = orderByTime(
+    e2eeRows.map((row) => ({
+      id: row.id,
+      row,
+      atMs: row.kind === 'message' ? row.atMs : undefined,
+    })),
   );
+  const separators = daySeparators(timedRows);
   const canCheckSecurity =
     e2eeThreadOpen &&
     peerId !== undefined &&
@@ -1323,7 +1329,7 @@ export function MessagesScreen({
               {sanitizeForTerminal(message.body)} <Text color={theme.muted}>· sending</Text>
             </Text>
           ))}
-          {e2eeRows.map((row) => {
+          {timedRows.map(({ row }) => {
             if (row.kind === 'message') {
               return (
                 <Box key={row.id} flexDirection="column">
