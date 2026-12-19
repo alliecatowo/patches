@@ -1,9 +1,16 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 
 const root = process.cwd();
-const workspaceArg = process.argv[2] ?? '';
+// pnpm forwards a literal `--` to the script (`pnpm lint:changed -- apps/server`). Read as
+// the workspace, it matched no file and the gate passed without linting anything (#420).
+const workspaceArg = process.argv.slice(2).find((arg) => arg !== '--') ?? '';
+if (workspaceArg && !existsSync(path.resolve(root, workspaceArg))) {
+  console.error(`No such directory: ${workspaceArg}`);
+  process.exit(1);
+}
 const workspace = workspaceArg
   ? path.relative(root, path.resolve(root, workspaceArg)).replaceAll(path.sep, '/')
   : '';
