@@ -35,10 +35,17 @@ jobs:
         run: pnpm --filter @patches/web exec playwright install --with-deps chromium
 
       # Storybook bundles workspace deps like @patches/markup/@patches/client from their
-      # tsup-built dist/ — build them (deps only, not @patches/web itself) like web.yml's
-      # `--filter @patches/web... build` does for the production bundle.
+      # tsup-built dist/ — build them (deps only, not @patches/web itself).
+      # #713: through turbo, not `pnpm --filter ... build`. The pnpm form ran each package's
+      # build script directly, so the turbo cache the setup action restores (scope
+      # `storybook`) was never consulted and every PR rebuilt the deps cold — duplicating
+      # ci.yml build-test's turbo build with zero cache reuse. Same task graph as build-test
+      # (`^build` + `gen`, same strict env). Deliberately keeps its own cache scope rather
+      # than `cache-scope: build-test`: this workflow runs concurrently with CI, and saving a
+      # deps-only cache under build-test's exact-sha key could pre-empt build-test's own save
+      # and starve `integration` of its full-build cache.
       - name: Build workspace dependencies
-        run: pnpm --filter @patches/web^... build
+        run: pnpm exec turbo run build --filter='@patches/web^...' --output-logs=errors-only
 
       - name: Build the Storybook bundle
         run: pnpm --filter @patches/web run storybook:build
