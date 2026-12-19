@@ -30,6 +30,10 @@ updates:
       # bump PR for it.
       - dependency-name: 'typescript'
         update-types: ['version-update:semver-major']
+      # #726: jsdom 31.3+ breaks Blob handling under Vitest 5.1.2. Remove this, and widen the
+      # catalog range, once a Vitest release fixes vitest-dev/vitest#12288.
+      - dependency-name: 'jsdom'
+        versions: ['>=31.3.0']
 
   - package-ecosystem: 'github-actions'
     directory: '/'
