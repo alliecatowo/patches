@@ -126,6 +126,15 @@ jobs:
                       "native gRPC service (internal_port 50051) must not expose :443"
                   )
 
+          # #708: the checks above only reject a wrong :443 mapping, so require the right one to
+          # exist too: no [[services]], a renamed block or a missing :443 must not deploy.
+          if not any(
+              svc.get("internal_port") == 8080
+              and 443 in [p.get("port") for p in svc.get("ports", [])]
+              for svc in cfg.get("services", [])
+          ):
+              errors.append("no [[services]] block exposes :443 on internal_port 8080")
+
           if errors:
               print("\n".join(errors), file=sys.stderr)
               sys.exit(1)
@@ -223,6 +232,15 @@ jobs:
                   errors.append(f"unexpected public service on internal_port={svc.get('internal_port')}")
           if "worker" in cfg.get("processes", {}):
               errors.append("the demo node must not run a worker (it could never scale to zero)")
+
+          # #708: the checks above only reject a wrong :443 mapping, so require the right one to
+          # exist too: no [[services]], a renamed block or a missing :443 must not deploy.
+          if not any(
+              svc.get("internal_port") == 8080
+              and 443 in [p.get("port") for p in svc.get("ports", [])]
+              for svc in cfg.get("services", [])
+          ):
+              errors.append("no [[services]] block exposes :443 on internal_port 8080")
 
           if errors:
               print("\n".join(errors), file=sys.stderr)
