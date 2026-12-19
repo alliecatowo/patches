@@ -5,7 +5,7 @@
   "globalPassThroughEnv": ["DATABASE_URL", "TEST_DATABASE_URL", "GRPC_HOST", "GRPC_PORT"],
   "tasks": {
     "gen": {
-      "outputs": ["src/generated/**"],
+      "outputs": ["src/generated/**", "src/generated-es/**"],
       "inputs": ["proto/**", "buf.yaml", "buf.gen.yaml"]
     },
     "build": {
@@ -19,7 +19,7 @@
       "outputLogs": "errors-only"
     },
     "test": {
-      "dependsOn": ["^build"],
+      "dependsOn": ["^build", "gen"],
       "outputs": [],
       "outputLogs": "errors-only"
     },
