@@ -160,17 +160,18 @@ jobs:
       - if: needs.plan.outputs.full-ci != 'true'
         run: git fetch origin main --quiet
 
-      # #193: affected-workspace scoping (see the `plan` job above). `@patches/web` is
-      # always unioned into the filter even in affected mode — never scoped out — because
-      # the bundle/dist checks right below unconditionally need its `dist/` to exist;
-      # turbo unions multiple `--filter` flags (OR, not AND), so this costs one extra
-      # workspace build in affected mode, not a narrower one.
+      # #193: affected-workspace scoping (see the `plan` job above). `@patches/web` and
+      # `@patches/mobile` are always unioned into the filter even in affected mode — never
+      # scoped out — because the bundle/dist checks right below unconditionally need web's
+      # `dist/` and mobile's built dependencies to exist;
+      # turbo unions multiple `--filter` flags (OR, not AND), so this costs extra workspace
+      # builds in affected mode, not narrower ones.
       - name: Build (affected workspaces + dependents, or full on main/full-ci)
         run: |
           if [ "${{ needs.plan.outputs.full-ci }}" = "true" ]; then
             pnpm exec turbo run build --output-logs=errors-only
           else
-            pnpm exec turbo run build --filter='...[origin/main]' --filter='@patches/web...' --output-logs=errors-only
+            pnpm exec turbo run build --filter='...[origin/main]' --filter='@patches/web...' --filter='@patches/mobile...' --output-logs=errors-only
           fi
 
       # B-176: the build step above already builds @patches/web (always, in both scoped
@@ -186,6 +187,12 @@ jobs:
 
       - name: Check web dist is a clean production build
         run: pnpm --filter @patches/web run dist:check
+
+      # #725: the mobile `build` script is only `tsc --noEmit`, which resolves specifiers
+      # differently from Metro, so a source tree that typechecks can still fail to bundle.
+      # This proves both native JS bundles resolve; it does not prove native startup.
+      - name: Check iOS and Android Metro bundles
+        run: pnpm --filter @patches/mobile run bundle:check
 
       # `--reporter=github-actions` (vitest 4, verified in package.json's pinned version)
       # turns test failures into inline GitHub Actions annotations at the failing
