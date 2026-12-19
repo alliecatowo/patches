@@ -24,6 +24,8 @@ export const INBOUND_MESSAGE_RECORD_PREFIX = '\0patches-e2ee-inbound-messages\0'
 
 const INBOUND_MESSAGE_RECORD_VERSION = 1;
 const INBOUND_MESSAGE_RECORD_VERSION_V2 = 2;
+/** Adds the per-row sender flag and receive time (issue #330); v1/v2 still decode. */
+const INBOUND_MESSAGE_RECORD_VERSION_V3 = 3;
 
 /**
  * Newest-N retention per conversation. The record is rewritten whole on every drain, so
@@ -40,6 +42,8 @@ export interface InboundMessageRecord {
   readonly body: string;
   /** True when received via own-device fanout from another linked device of the viewer. */
   readonly sentByViewer?: boolean;
+  /** The node's receive time, epoch ms; absent on rows stored before it was kept. */
+  readonly atMs?: number | undefined;
 }
 
 /** The slice of the vault this store needs — satisfied structurally by
@@ -61,6 +65,7 @@ export function inboundMessageRow(record: InboundMessageRecord): InboxMessageRow
     senderLabel: record.senderLabel,
     body: record.body,
     sentByViewer: record.sentByViewer === true,
+    ...(record.atMs === undefined ? {} : { atMs: record.atMs }),
   };
 }
 
@@ -74,12 +79,29 @@ export function inboundMessagesToRecords(rows: readonly InboxRow[]): InboundMess
   const records: InboundMessageRecord[] = [];
   for (const row of rows) {
     if (row.kind !== 'message' || row.sentByViewer) continue;
-    records.push({ id: row.id, senderLabel: row.senderLabel, body: row.body });
+    records.push({
+      id: row.id,
+      senderLabel: row.senderLabel,
+      body: row.body,
+      ...(row.atMs === undefined ? {} : { atMs: row.atMs }),
+    });
   }
   return records;
 }
 
 export function encodeInboundMessages(records: readonly InboundMessageRecord[]): Uint8Array {
+  if (records.some((record) => record.atMs !== undefined)) {
+    const timed = new ByteWriter().u8(INBOUND_MESSAGE_RECORD_VERSION_V3).u32(records.length);
+    for (const record of records) {
+      timed
+        .string(record.id)
+        .string(record.senderLabel)
+        .string(record.body)
+        .u8(record.sentByViewer === true ? 1 : 0)
+        .u64(record.atMs ?? 0);
+    }
+    return timed.finish();
+  }
   const v2 = records.some((record) => record.sentByViewer === true);
   const writer = new ByteWriter()
     .u8(v2 ? INBOUND_MESSAGE_RECORD_VERSION_V2 : INBOUND_MESSAGE_RECORD_VERSION)
@@ -94,7 +116,11 @@ export function encodeInboundMessages(records: readonly InboundMessageRecord[]):
 function decodeInboundMessages(bytes: Uint8Array): InboundMessageRecord[] {
   const reader = new ByteReader(bytes);
   const version = reader.u8();
-  if (version !== INBOUND_MESSAGE_RECORD_VERSION && version !== INBOUND_MESSAGE_RECORD_VERSION_V2) {
+  if (
+    version !== INBOUND_MESSAGE_RECORD_VERSION &&
+    version !== INBOUND_MESSAGE_RECORD_VERSION_V2 &&
+    version !== INBOUND_MESSAGE_RECORD_VERSION_V3
+  ) {
     throw new VaultCorruptionError();
   }
   const count = reader.u32();
@@ -103,12 +129,20 @@ function decodeInboundMessages(bytes: Uint8Array): InboundMessageRecord[] {
     const id = reader.string();
     const senderLabel = reader.string();
     const body = reader.string();
-    if (version === INBOUND_MESSAGE_RECORD_VERSION_V2) {
+    if (
+      version === INBOUND_MESSAGE_RECORD_VERSION_V2 ||
+      version === INBOUND_MESSAGE_RECORD_VERSION_V3
+    ) {
       const flag = reader.u8();
       if (flag !== 0 && flag !== 1) throw new VaultCorruptionError();
-      records.push(
-        flag === 1 ? { id, senderLabel, body, sentByViewer: true } : { id, senderLabel, body },
-      );
+      const atMs = version === INBOUND_MESSAGE_RECORD_VERSION_V3 ? reader.u64() : 0;
+      records.push({
+        id,
+        senderLabel,
+        body,
+        ...(flag === 1 ? { sentByViewer: true } : {}),
+        ...(atMs === 0 ? {} : { atMs }),
+      });
     } else {
       records.push({ id, senderLabel, body });
     }

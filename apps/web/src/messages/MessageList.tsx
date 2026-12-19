@@ -1,4 +1,10 @@
-import { resolvePeerLabel, type LabelledMember } from '@patches/domain';
+import {
+  daySeparators,
+  formatMessageDay,
+  formatMessageTime,
+  resolvePeerLabel,
+  type LabelledMember,
+} from '@patches/domain';
 import { type JSX, useEffect, useRef, useState } from 'react';
 
 import { ConversationsIllustration, EmptyState } from '../components/ui/index.js';
@@ -26,14 +32,13 @@ interface RenderGroup {
 }
 
 /**
- * Groups adjacent rows from the same sender into one visual cluster (spec: "grouped by sender
- * + minute"). `InboxRow` (`e2ee/runtime.ts`) carries no wire timestamp today — only an opaque
- * dedupe id — so grouping here is by sender adjacency only; per-message timestamps and day
- * separators need that field threaded through the decrypt pipeline first (tracked as a
- * follow-up, out of scope here since that pipeline lives in the E2EE module another change
- * owns).
+ * Groups adjacent rows from the same sender into one visual cluster; a new day starts a new
+ * cluster so its separator can sit between bubbles.
  */
-function groupRows(rows: readonly InboxRow[]): RenderGroup[] {
+function groupRows(
+  rows: readonly InboxRow[],
+  opensDay: ReadonlyMap<string, string>,
+): RenderGroup[] {
   const groups: RenderGroup[] = [];
   for (const row of rows) {
     const mine = row.kind === 'message' && row.sentByViewer;
@@ -44,6 +49,7 @@ function groupRows(rows: readonly InboxRow[]): RenderGroup[] {
       row.kind === 'message' &&
       last.rows[0]?.kind === 'message' &&
       last.mine === mine &&
+      !opensDay.has(row.id) &&
       last.senderLabel === senderLabel
     ) {
       groups[groups.length - 1] = { ...last, rows: [...last.rows, row] };
@@ -89,7 +95,10 @@ export function MessageList({
     if (el !== null) el.scrollTop = el.scrollHeight;
   }, []);
 
-  const groups = groupRows(rows);
+  const separators = daySeparators(
+    rows.map((row) => ({ id: row.id, atMs: row.kind === 'message' ? row.atMs : undefined })),
+  );
+  const groups = groupRows(rows, separators);
   const dividerIndex =
     unreadSnapshot !== undefined && unreadSnapshot > 0
       ? Math.max(0, groups.length - unreadSnapshot)
@@ -118,6 +127,11 @@ export function MessageList({
     >
       {groups.map((group, index) => (
         <div key={group.key}>
+          {separators.has(group.key) ? (
+            <div className={styles['dayDivider']} role="separator">
+              {separators.get(group.key)}
+            </div>
+          ) : null}
           {index === dividerIndex ? (
             <div className={styles['unreadDivider']} role="separator" aria-label="Unread messages">
               Unread
@@ -179,6 +193,15 @@ function MessageGroup({
               .join(' ')}
           >
             {row.body}
+            {row.atMs === undefined ? null : (
+              <time
+                className={styles['time']}
+                dateTime={new Date(row.atMs).toISOString()}
+                title={formatMessageDay(row.atMs)}
+              >
+                {formatMessageTime(row.atMs)}
+              </time>
+            )}
           </p>
         ) : null,
       )}

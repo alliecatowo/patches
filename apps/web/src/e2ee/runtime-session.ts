@@ -91,6 +91,7 @@ import {
   type QuarantineStore,
   type QuarantinedEnvelopeRecord,
 } from './runtime.js';
+import { toDate } from './wire-time.js';
 
 export interface E2eeRuntimeOptions {
   readonly vault: RatchetSessionVault;
@@ -816,6 +817,7 @@ export class E2eeSessionRuntime {
                   senderLabel: row.senderLabel,
                   body: row.body,
                   ...(row.sentByViewer ? { sentByViewer: true } : {}),
+                  ...(row.atMs === undefined ? {} : { atMs: row.atMs }),
                 },
               ]),
             ),
@@ -862,12 +864,14 @@ export class E2eeSessionRuntime {
       return { kind: 'undisplayable', id: envelope.envelopeId };
     }
     if (payload.kind === 'chat') {
+      const atMs = toDate(envelope.receivedAt)?.getTime();
       return {
         kind: 'message',
         id: envelope.envelopeId,
         senderLabel,
         body: payload.body ?? '',
         sentByViewer,
+        ...(atMs === undefined ? {} : { atMs }),
       };
     }
     // History transfer: display-only provenance, parsed and labeled, never fed back

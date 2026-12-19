@@ -55,4 +55,26 @@ describe('MessageList', () => {
     expect(screen.getByText('Violet (@violet)')).toBeInTheDocument();
     expect(screen.queryByText('@actor-1')).not.toBeInTheDocument();
   });
+
+  it('shows each message time and a separator per day, skipping untimed rows (#330)', () => {
+    const timed = (id: string, day: number): InboxRow => ({
+      kind: 'message',
+      id,
+      senderLabel: 'you',
+      body: id,
+      sentByViewer: true,
+      atMs: new Date(2026, 0, day, 9, 30).getTime(),
+    });
+    render(
+      <MessageList
+        rows={[messageRow('old', 'you', 'untimed', true), timed('a', 5), timed('b', 6)]}
+        initialUnreadCount={0}
+      />,
+    );
+    expect(screen.getAllByRole('separator').map((node) => node.textContent)).toEqual([
+      'Mon, 5 Jan 2026',
+      'Tue, 6 Jan 2026',
+    ]);
+    expect(screen.getAllByText('09:30')).toHaveLength(2);
+  });
 });

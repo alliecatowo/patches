@@ -96,6 +96,7 @@ import {
   type QuarantineStore,
   type QuarantinedEnvelopeRecord,
 } from './runtime.js';
+import { toDate } from '../api/wire/time.js';
 
 export interface E2eeRuntimeOptions {
   readonly vault: RatchetSessionVault;
@@ -1000,11 +1001,13 @@ export class E2eeSessionRuntime {
                   senderLabel: row.senderLabel,
                   body: row.body,
                   sentByViewer: true,
+                  ...(row.atMs === undefined ? {} : { atMs: row.atMs }),
                 }
               : {
                   id: row.id,
                   senderLabel: row.senderLabel,
                   body: row.body,
+                  ...(row.atMs === undefined ? {} : { atMs: row.atMs }),
                 };
             prepared.set(
               inboundRecordKey(conversationId),
@@ -1118,6 +1121,7 @@ export class E2eeSessionRuntime {
       };
     }
     if (payload.kind === 'chat') {
+      const atMs = toDate(envelope.receivedAt)?.getTime();
       return {
         row: {
           kind: 'message',
@@ -1125,6 +1129,7 @@ export class E2eeSessionRuntime {
           senderLabel,
           body: payload.body ?? '',
           sentByViewer,
+          ...(atMs === undefined ? {} : { atMs }),
         },
         control: undefined,
       };

@@ -190,15 +190,9 @@ function MessageThread({ conversationId }: { readonly conversationId: string }):
     setSending(true);
     setLastDraft(body);
     try {
-      await webE2ee().send(conversationId, body);
-      const local: InboxRow = {
-        kind: 'message',
-        id: `local-${crypto.randomUUID()}`,
-        senderLabel: 'you',
-        body,
-        sentByViewer: true,
-      };
-      setRows((previous) => [...previous, local]);
+      // The stored row's own id and send time, so the next poll does not add it twice.
+      const sent = await webE2ee().send(conversationId, body);
+      setRows((previous) => [...previous, sent]);
       setSendFailed(false);
     } catch (error) {
       setSendFailed(true);

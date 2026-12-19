@@ -5,6 +5,8 @@ import {
   mayDescribeAsEndToEndEncrypted,
   requiredConversationDisclosure,
   resolvePeerLabel,
+  daySeparators,
+  formatMessageTime,
   type ConversationSecurityMode as DomainConversationSecurityMode,
 } from '@patches/domain';
 import { CONVERSATION_SECURITY_MODE, E2EE_GROUP_CHANGE_KIND } from '../api/wire/enums.js';
@@ -742,6 +744,9 @@ export function MessagesScreen({
   const peerId = peerActorIdOf(selectedConversation, viewerActorId);
   const peerLabel = (label: string): string =>
     resolvePeerLabel(label, selectedConversation?.members ?? []);
+  const separators = daySeparators(
+    e2eeRows.map((row) => ({ id: row.id, atMs: row.kind === 'message' ? row.atMs : undefined })),
+  );
   const canCheckSecurity =
     e2eeThreadOpen &&
     peerId !== undefined &&
@@ -1321,15 +1326,21 @@ export function MessagesScreen({
           {e2eeRows.map((row) => {
             if (row.kind === 'message') {
               return (
-                <Text key={row.id}>
-                  <Text color={theme.muted}>
-                    {sanitizeForTerminal(peerLabel(row.senderLabel))}:{' '}
-                  </Text>
-                  {sanitizeForTerminal(row.body)}
-                  {row.deliveryFailed === true ? (
-                    <Text color={theme.error}> · not delivered</Text>
+                <Box key={row.id} flexDirection="column">
+                  {separators.has(row.id) ? (
+                    <Text color={theme.muted}>-- {separators.get(row.id)} --</Text>
                   ) : null}
-                </Text>
+                  <Text>
+                    <Text color={theme.muted}>
+                      {row.atMs === undefined ? '' : `${formatMessageTime(row.atMs)} `}
+                      {sanitizeForTerminal(peerLabel(row.senderLabel))}:{' '}
+                    </Text>
+                    {sanitizeForTerminal(row.body)}
+                    {row.deliveryFailed === true ? (
+                      <Text color={theme.error}> · not delivered</Text>
+                    ) : null}
+                  </Text>
+                </Box>
               );
             }
             if (row.kind === 'unverifiable') {

@@ -72,6 +72,7 @@ export function ownMessageRow(record: OwnMessageRecord): InboxMessageRow {
     senderLabel: 'you',
     body: record.body,
     sentByViewer: true,
+    atMs: record.sentAtMs,
     ...(record.deliveryState === 'failed' ? { deliveryFailed: true } : {}),
   };
 }
@@ -147,20 +148,30 @@ export async function recordOwnMessage(
 }
 
 /**
- * Own rows first (by local send time), then the rows drained from the mailbox in the
- * order the node delivered them. Received envelopes carry no timestamp this device can
- * trust — ADR 0020 §8 keeps send time out of the node-visible metadata — so within one
- * session the received half stays in observation order rather than being interleaved
- * against a clock that does not exist. Ids already seen in `drained` win, so a row this
- * device echoed after its own send is never duplicated by a later load.
+ * Interleaves own rows (local send time) with the rows drained from the mailbox (the
+ * node's receive time, issue #330), keeping each side's own order. Drained rows without a
+ * time — stored before it was kept, or system notices — stay where they are, and own rows
+ * older than the next timed row go ahead of them, so a wholly untimed thread still reads
+ * own-first. The two clocks can disagree, so near-simultaneous messages may swap. Ids
+ * already seen in `drained` win, so a row this device echoed after its own send is never
+ * duplicated by a later load.
  */
-export function mergeOwnMessages<Row extends { readonly id: string }>(
-  own: readonly OwnMessageRecord[],
-  drained: readonly Row[],
-): readonly (Row | InboxMessageRow)[] {
+export function mergeOwnMessages<
+  Row extends { readonly id: string; readonly atMs?: number | undefined },
+>(own: readonly OwnMessageRecord[], drained: readonly Row[]): readonly (Row | InboxMessageRow)[] {
   const seen = new Set(drained.map((row) => row.id));
-  const ownRows = own
-    .filter((record) => !seen.has(ownMessageRowId(record.clientMessageId)))
-    .map(ownMessageRow);
-  return [...ownRows, ...drained];
+  const pending = own.filter((record) => !seen.has(ownMessageRowId(record.clientMessageId)));
+  const merged: (Row | InboxMessageRow)[] = [];
+  let next = 0;
+  drained.forEach((row, index) => {
+    const boundary = drained.slice(index).find((later) => later.atMs !== undefined)?.atMs;
+    for (;;) {
+      const record = pending[next];
+      if (record === undefined || (boundary !== undefined && record.sentAtMs > boundary)) break;
+      merged.push(ownMessageRow(record));
+      next += 1;
+    }
+    merged.push(row);
+  });
+  return [...merged, ...pending.slice(next).map(ownMessageRow)];
 }

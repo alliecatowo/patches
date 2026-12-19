@@ -172,6 +172,7 @@ describe('MessagesScreen', () => {
           senderLabel: '@actor-alice',
           body: 'hi there',
           sentByViewer: false,
+          atMs: new Date(2026, 0, 5, 9, 30).getTime(),
         },
       ],
     });
@@ -182,7 +183,8 @@ describe('MessagesScreen', () => {
     await waitForFrame(lastFrame, '@alice');
     stdin.write(KEY.enter);
     const frame = await waitForFrame(lastFrame, 'hi there');
-    expect(frame).toContain('Alice (@alice): hi there');
+    expect(frame).toContain('-- Mon, 5 Jan 2026 --');
+    expect(frame).toContain('09:30 Alice (@alice): hi there');
     expect(frame).not.toContain('@actor-alice');
   });
 
