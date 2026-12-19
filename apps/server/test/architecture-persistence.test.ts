@@ -17,8 +17,9 @@ import { describe, expect, it } from 'vitest';
  * - Rule 5: every raw `.query()` carries a comment directly above it.
  * - `@InjectRepository` is foreclosed: it silently escapes transactions.
  *
- * Limits: rule 3 sees `save`/`insert`/`update`/`delete`/`remove`/`upsert` on a `DataSource`
- * manager, `Repository` or query builder, not writes made in raw SQL.
+ * Limits: rule 3 sees writes through an `EntityManager`, `Repository` (or subclass) or query
+ * builder, not writes made in raw SQL. It covers `apps/server` only: the worker is a separate
+ * process with no modules, so no ownership applies to it (#350 scopes the same way).
  */
 const repoRoot = join(__dirname, '../../..');
 
@@ -42,7 +43,21 @@ const { options } = ts.parseJsonConfigFileContent(
 const program = ts.createProgram(files, options);
 const checker = program.getTypeChecker();
 
-const WRITES = new Set(['save', 'insert', 'update', 'delete', 'remove', 'upsert']);
+const WRITES = new Set([
+  'save',
+  'insert',
+  'update',
+  'delete',
+  'remove',
+  'upsert',
+  'softDelete',
+  'softRemove',
+  'restore',
+  'recover',
+  'increment',
+  'decrement',
+  'clear',
+]);
 
 interface Write {
   module: string;
@@ -53,8 +68,23 @@ interface Write {
 const writes: Write[] = [];
 const unresolved: string[] = [];
 
-const typeName = (type: ts.Type): string | undefined =>
-  checker.getNonNullableType(type).getSymbol()?.getName();
+const TYPEORM_KINDS = ['DataSource', 'EntityManager', 'QueryRunner', 'Repository'];
+
+/** The TypeORM class `type` is, or extends, with the matching (base) type. */
+const typeormKind = (type: ts.Type): { kind: string; type: ts.Type } | undefined => {
+  const own = checker.getNonNullableType(type);
+  const name = own.getSymbol()?.getName();
+  if (name && (TYPEORM_KINDS.includes(name) || name.endsWith('QueryBuilder'))) {
+    return { kind: name, type: own };
+  }
+  const target = (own as ts.TypeReference).target ?? own;
+  if (!target.isClassOrInterface()) return undefined;
+  for (const base of checker.getBaseTypes(target)) {
+    const found = typeormKind(base);
+    if (found) return found;
+  }
+  return undefined;
+};
 
 /** `Post`, `Post[]`, `DeepPartial<Post>` or the class `Post` itself → `'Post'`. */
 const entityName = (node: ts.Expression): string | undefined => {
@@ -94,16 +124,49 @@ const queryBuilderTarget = (call: ts.CallExpression): string | undefined => {
     node = node.expression.expression;
     // `repository.createQueryBuilder()` names its target by the repository's type.
     const receiverType = checker.getTypeAtLocation(node);
-    if (name === 'createQueryBuilder' && typeName(receiverType) === 'Repository') {
-      return repositoryEntity(receiverType);
+    const repository = typeormKind(receiverType);
+    if (name === 'createQueryBuilder' && repository?.kind === 'Repository') {
+      return repositoryEntity(repository.type);
     }
   }
   return undefined;
 };
 
 /** Does `fn` declare a parameter typed (at least partly) `EntityManager`? */
-const takesManager = (fn: ts.FunctionLikeDeclaration): boolean =>
-  fn.parameters.some((p) => /\bEntityManager\b/.test(p.type?.getText() ?? ''));
+const takesManager = (fn: ts.SignatureDeclaration): boolean =>
+  fn.parameters.some((parameter) => {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(parameter));
+    return (type.isUnion() ? type.types : [type]).some((member) => {
+      const kind = typeormKind(member)?.kind;
+      if (kind) return kind === 'EntityManager';
+      // A manager carried in an options object.
+      return member
+        .getProperties()
+        .some(
+          (property) =>
+            typeormKind(checker.getTypeOfSymbolAtLocation(property, parameter))?.kind ===
+            'EntityManager',
+        );
+    });
+  });
+
+/** `dataSource.transaction()` or `dataSource.manager.transaction()`: a new pooled connection. */
+const opensConnection = (receiver: ts.Expression): boolean =>
+  typeormKind(checker.getTypeAtLocation(receiver))?.kind === 'DataSource' ||
+  (ts.isPropertyAccessExpression(receiver) &&
+    receiver.name.text === 'manager' &&
+    typeormKind(checker.getTypeAtLocation(receiver.expression))?.kind === 'DataSource');
+
+/** Is there an explanatory comment (not just a tool directive) in the block ending at `end`? */
+const explained = (lines: string[], end: number): boolean => {
+  for (let index = end; index >= 0; index -= 1) {
+    const line = lines[index]!.trim();
+    if (!/^(\/\/|\/\*|\*)/.test(line)) return false;
+    const text = line.replace(/^[/* ]+|\*\/$/g, '').trim();
+    if (text && !/^(eslint|prettier|@ts-|istanbul|v8 |c8 )/.test(text)) return true;
+  }
+  return false;
+};
 
 const rule1Nested: string[] = [];
 const rule1Adapters: string[] = [];
@@ -113,13 +176,16 @@ const injectRepository: string[] = [];
 for (const source of program.getSourceFiles()) {
   if (!files.includes(source.fileName)) continue;
   const file = relative(repoRoot, source.fileName);
-  const module = /^apps\/server\/src\/modules\/([^/]+)\//.exec(file)?.[1];
+  // Server code outside `modules/` owns nothing, so any write there is foreign.
+  const module = file.startsWith('apps/server/')
+    ? (/\/modules\/([^/]+)\//.exec(file)?.[1] ?? 'non-module code')
+    : undefined;
   const lines = source.text.split('\n');
   const lineOf = (node: ts.Node): number =>
     source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
 
   const visit = (node: ts.Node, inManagerFunction: boolean): void => {
-    if (ts.isFunctionLike(node) && 'body' in node) {
+    if (ts.isFunctionLike(node)) {
       inManagerFunction ||= takesManager(node);
     }
     if (ts.isDecorator(node) && node.getText().startsWith('@InjectRepository')) {
@@ -128,22 +194,29 @@ for (const source of program.getSourceFiles()) {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const { expression: receiver, name } = node.expression;
       const receiverType = checker.getTypeAtLocation(receiver);
-      const kind = typeName(receiverType);
+      const typeorm = typeormKind(receiverType);
+      const kind = typeorm?.kind;
       const where = `${file}:${lineOf(name)}`;
 
-      if (name.text === 'transaction' && kind === 'DataSource') {
+      if (name.text === 'transaction' && opensConnection(receiver)) {
         if (inManagerFunction) rule1Nested.push(where);
         if (/\.(controller|guard|interceptor)\.ts$/.test(file)) rule1Adapters.push(where);
       }
 
-      if (name.text === 'query' && ['DataSource', 'EntityManager', 'QueryRunner'].includes(kind!)) {
+      if (name.text === 'query' && TYPEORM_KINDS.includes(kind!)) {
         // The comment must sit directly above the statement that makes the call.
+        // A class property or concise arrow has no statement of its own.
         let statement: ts.Node = node;
-        while (!ts.isStatement(statement)) statement = statement.parent;
-        const previous = lines[lineOf(statement) - 2]?.trim() ?? '';
-        const above = lines[lineOf(name) - 2]?.trim() ?? '';
-        const isComment = (line: string): boolean => /^(\/\/|\/\*|\*)/.test(line);
-        if (!isComment(previous) && !isComment(above)) rule5.push({ file, where });
+        while (
+          !ts.isStatement(statement) &&
+          !ts.isPropertyDeclaration(statement) &&
+          !(ts.isArrowFunction(statement) && !ts.isBlock(statement.body))
+        ) {
+          statement = statement.parent;
+        }
+        if (!explained(lines, lineOf(statement) - 2) && !explained(lines, lineOf(name) - 2)) {
+          rule5.push({ file, where });
+        }
       }
 
       if (module && WRITES.has(name.text)) {
@@ -152,8 +225,8 @@ for (const source of program.getSourceFiles()) {
         let isWrite = true;
         if (kind === 'EntityManager') {
           entity = first && entityName(first);
-        } else if (kind === 'Repository' || kind === 'TreeRepository') {
-          entity = repositoryEntity(receiverType);
+        } else if (kind === 'Repository') {
+          entity = repositoryEntity(typeorm!.type);
         } else if (kind?.endsWith('QueryBuilder')) {
           entity = queryBuilderTarget(node);
         } else {
