@@ -10,7 +10,7 @@ import styles from './LandingRoute.module.css';
 /** The terminal client, from the newest GitHub release (npm 12 needs `--allow-remote=all`
  * for a remote tarball). A registry package and Homebrew are planned. */
 export const TUI_INSTALL_COMMAND =
-  'npm install --global --allow-remote=all https://github.com/alliecatowo/patches/releases/download/v0.1.0-alpha.7/patches-social-0.1.0-alpha.7.tgz';
+  'npm install --global --allow-remote=all https://github.com/alliecatowo/patches/releases/download/v0.1.0-alpha.8/patches-social-0.1.0-alpha.8.tgz';
 
 const REPO_URL = 'https://github.com/alliecatowo/patches';
 
