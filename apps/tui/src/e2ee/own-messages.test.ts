@@ -80,6 +80,7 @@ describe('own-message vault store', () => {
       body: 'never left',
       sentByViewer: true,
       deliveryFailed: true,
+      atMs: 5,
     });
   });
 
@@ -165,5 +166,23 @@ describe('own-message vault store', () => {
     await vault.wipe();
 
     expect(await loadOwnMessages(vault, 'conv')).toEqual([]);
+  });
+
+  it('interleaves own and drained rows by time, leaving untimed rows in place (#330)', () => {
+    const own = [1, 3, 5].map((sentAtMs) => ({
+      clientMessageId: String(sentAtMs),
+      body: 'mine',
+      sentAtMs,
+      deliveryState: 'sent' as const,
+    }));
+    const drained = [{ id: 'legacy' }, { id: 'e2', atMs: 2 }, { id: 'e4', atMs: 4 }];
+    expect(mergeOwnMessages(own, drained).map((row) => row.id)).toEqual([
+      'own:1',
+      'legacy',
+      'e2',
+      'own:3',
+      'e4',
+      'own:5',
+    ]);
   });
 });

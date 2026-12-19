@@ -1,3 +1,11 @@
+import {
+  daySeparators,
+  formatMessageDay,
+  formatMessageTime,
+  orderByTime,
+  resolvePeerLabel,
+  type LabelledMember,
+} from '@patches/domain';
 import { type JSX, useEffect, useRef, useState } from 'react';
 
 import { ConversationsIllustration, EmptyState } from '../components/ui/index.js';
@@ -13,6 +21,8 @@ export interface MessageListProps {
    */
   readonly initialUnreadCount: number;
   readonly emptyLabel?: string;
+  /** Conversation members (including departed ones), used to name peers. */
+  readonly members?: readonly LabelledMember[];
 }
 
 interface RenderGroup {
@@ -23,14 +33,13 @@ interface RenderGroup {
 }
 
 /**
- * Groups adjacent rows from the same sender into one visual cluster (spec: "grouped by sender
- * + minute"). `InboxRow` (`e2ee/runtime.ts`) carries no wire timestamp today — only an opaque
- * dedupe id — so grouping here is by sender adjacency only; per-message timestamps and day
- * separators need that field threaded through the decrypt pipeline first (tracked as a
- * follow-up, out of scope here since that pipeline lives in the E2EE module another change
- * owns).
+ * Groups adjacent rows from the same sender into one visual cluster; a new day starts a new
+ * cluster so its separator can sit between bubbles.
  */
-function groupRows(rows: readonly InboxRow[]): RenderGroup[] {
+function groupRows(
+  rows: readonly InboxRow[],
+  opensDay: ReadonlyMap<string, string>,
+): RenderGroup[] {
   const groups: RenderGroup[] = [];
   for (const row of rows) {
     const mine = row.kind === 'message' && row.sentByViewer;
@@ -41,6 +50,7 @@ function groupRows(rows: readonly InboxRow[]): RenderGroup[] {
       row.kind === 'message' &&
       last.rows[0]?.kind === 'message' &&
       last.mine === mine &&
+      !opensDay.has(row.id) &&
       last.senderLabel === senderLabel
     ) {
       groups[groups.length - 1] = { ...last, rows: [...last.rows, row] };
@@ -55,6 +65,7 @@ export function MessageList({
   rows,
   initialUnreadCount,
   emptyLabel,
+  members = [],
 }: MessageListProps): JSX.Element {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [pendingNew, setPendingNew] = useState(0);
@@ -85,7 +96,14 @@ export function MessageList({
     if (el !== null) el.scrollTop = el.scrollHeight;
   }, []);
 
-  const groups = groupRows(rows);
+  const timedRows = orderByTime(
+    rows.map((row) => ({ id: row.id, row, atMs: row.kind === 'message' ? row.atMs : undefined })),
+  );
+  const separators = daySeparators(timedRows);
+  const groups = groupRows(
+    timedRows.map((entry) => entry.row),
+    separators,
+  );
   const dividerIndex =
     unreadSnapshot !== undefined && unreadSnapshot > 0
       ? Math.max(0, groups.length - unreadSnapshot)
@@ -114,12 +132,17 @@ export function MessageList({
     >
       {groups.map((group, index) => (
         <div key={group.key}>
+          {separators.has(group.key) ? (
+            <div className={styles['dayDivider']} role="separator">
+              {separators.get(group.key)}
+            </div>
+          ) : null}
           {index === dividerIndex ? (
             <div className={styles['unreadDivider']} role="separator" aria-label="Unread messages">
               Unread
             </div>
           ) : null}
-          <MessageGroup group={group} />
+          <MessageGroup group={group} members={members} />
         </div>
       ))}
       {pendingNew > 0 ? (
@@ -139,12 +162,18 @@ export function MessageList({
   );
 }
 
-function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
+function MessageGroup({
+  group,
+  members,
+}: {
+  group: RenderGroup;
+  members: readonly LabelledMember[];
+}): JSX.Element {
   if (group.rows[0]?.kind !== 'message') {
     return (
       <>
         {group.rows.map((row) => (
-          <NonMessageRow key={row.id} row={row} />
+          <NonMessageRow key={row.id} row={row} members={members} />
         ))}
       </>
     );
@@ -152,7 +181,9 @@ function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
   const lastIndex = group.rows.length - 1;
   return (
     <div className={`${styles['group']} ${group.mine ? styles['groupMine'] : ''}`}>
-      {!group.mine ? <p className={styles['groupLabel']}>{group.senderLabel}</p> : null}
+      {!group.mine ? (
+        <p className={styles['groupLabel']}>{resolvePeerLabel(group.senderLabel, members)}</p>
+      ) : null}
       {group.rows.map((row, index) =>
         row.kind === 'message' ? (
           <p
@@ -167,6 +198,15 @@ function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
               .join(' ')}
           >
             {row.body}
+            {row.atMs === undefined ? null : (
+              <time
+                className={styles['time']}
+                dateTime={new Date(row.atMs).toISOString()}
+                title={formatMessageDay(row.atMs)}
+              >
+                {formatMessageTime(row.atMs)}
+              </time>
+            )}
           </p>
         ) : null,
       )}
@@ -174,21 +214,30 @@ function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
   );
 }
 
-function NonMessageRow({ row }: { row: InboxRow }): JSX.Element {
+function NonMessageRow({
+  row,
+  members,
+}: {
+  row: InboxRow;
+  members: readonly LabelledMember[];
+}): JSX.Element {
   if (row.kind === 'unverifiable') {
     return (
       <div className={styles['systemRow']}>
-        <p>A message from {row.senderLabel} could not be verified and is not shown.</p>
+        <p>
+          A message from {resolvePeerLabel(row.senderLabel, members)} could not be verified and is
+          not shown.
+        </p>
       </div>
     );
   }
   if (row.kind === 'history') {
     return (
       <div className={styles['systemRow']}>
-        <p>History re-delivered by {row.fromLabel}:</p>
+        <p>History re-delivered by {resolvePeerLabel(row.fromLabel, members)}:</p>
         {row.entries.map((entry, index) => (
           <p key={index}>
-            {entry.senderLabel}: {entry.body}
+            {resolvePeerLabel(entry.senderLabel, members)}: {entry.body}
           </p>
         ))}
       </div>

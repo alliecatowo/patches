@@ -153,6 +153,7 @@ describe('vault-backed sender — own messages survive a restart (issue #332)', 
         senderLabel: 'you',
         body: 'hello from alice',
         sentByViewer: true,
+        atMs: now(),
       },
     ]);
   });
@@ -208,6 +209,7 @@ describe('vault-backed sender — own messages survive a restart (issue #332)', 
       senderLabel: 'you',
       body: 'never left the device',
       sentByViewer: true,
+      atMs: now(),
       deliveryFailed: true,
     });
     // The send never reached the node, so no envelope id exists: the id can only be the

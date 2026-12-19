@@ -81,7 +81,7 @@ describe('MessagesScreen end-to-end seams (B-101)', () => {
     stdin.write(KEY.enter);
     const frame = await waitForFrame(lastFrame, 'hello from the vault');
     expect(frame).toContain('[E2EE]');
-    expect(frame).toContain('@actor-peer:');
+    expect(frame).toContain('@peer:');
 
     // A second poll delivering the same envelope id must not duplicate the row.
     await new Promise((resolve) => setTimeout(resolve, 120));
@@ -104,7 +104,7 @@ describe('MessagesScreen end-to-end seams (B-101)', () => {
     );
     await waitForFrame(lastFrame, '[E2EE]');
     stdin.write(KEY.enter);
-    await waitForFrame(lastFrame, unverifiableMessageCopy('@actor-peer'));
+    await waitForFrame(lastFrame, unverifiableMessageCopy('@peer'));
     const frame = stripSgr(lastFrame() ?? '');
     expect(frame).not.toContain('hello');
   });
@@ -128,7 +128,7 @@ describe('MessagesScreen end-to-end seams (B-101)', () => {
     );
     await waitForFrame(lastFrame, '[E2EE]');
     stdin.write(KEY.enter);
-    await waitForFrame(lastFrame, 'Re-delivered history from @actor-peer');
+    await waitForFrame(lastFrame, 'Re-delivered history from @peer');
     expect(stripSgr(lastFrame() ?? '')).toContain('provenance');
     expect(stripSgr(lastFrame() ?? '')).toContain('an older message');
   });
@@ -220,7 +220,7 @@ describe('MessagesScreen end-to-end seams (B-101)', () => {
     );
     await waitForFrame(lastFrame, '[E2EE]');
     stdin.write(KEY.enter);
-    await waitForFrame(lastFrame, '@actor-peer is typing…');
+    await waitForFrame(lastFrame, '@peer is typing…');
 
     // The next drain delivers the stop edge, which must clear the indicator rather than
     // waiting for the 3s TTL — "typing…" must not pin to the screen after the peer stops.

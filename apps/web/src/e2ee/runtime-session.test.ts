@@ -17,6 +17,7 @@
  * (`signDeviceCertificate`, `signDeviceRoster`, `signPreKeyBundle`), so sessions here run
  * the real X3DH/Double Ratchet code, not a stand-in.
  */
+import { timestampFromDate } from '@bufbuild/protobuf/wkt';
 import 'fake-indexeddb/auto';
 
 import {
@@ -537,7 +538,10 @@ describe('E2eeSessionRuntime.pollMailbox', () => {
       body: 'hi there',
       envelopeId: 'env-1',
     });
-    const mailbox = queueMailbox([[envelope]], new Map([[peer.actorId, peer]]));
+    const mailbox = queueMailbox(
+      [[{ ...envelope, receivedAt: timestampFromDate(new Date(NOW)) }]],
+      new Map([[peer.actorId, peer]]),
+    );
     const runtime = new E2eeSessionRuntime({
       vault,
       identity: self,
@@ -556,6 +560,7 @@ describe('E2eeSessionRuntime.pollMailbox', () => {
         senderLabel: `@${peer.actorId}`,
         body: 'hi there',
         sentByViewer: false,
+        atMs: NOW,
       },
     ]);
     expect(mailbox.state.acked).toEqual(['env-1']);

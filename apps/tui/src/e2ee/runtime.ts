@@ -141,6 +141,8 @@ export interface E2eeMailboxEnvelopeLike {
   ciphertext: Uint8Array;
   frankingCommitment: Uint8Array;
   frankingTag?: { profile: string } | undefined;
+  /** When the envelope landed in this mailbox, by the node's clock. */
+  receivedAt?: { seconds: bigint; nanos: number } | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +255,9 @@ export interface InboxMessageRow {
   readonly senderLabel: string;
   readonly body: string;
   readonly sentByViewer: boolean;
+  /** Epoch ms: the node's receive time, or this device's send time for its own message.
+   * Absent on rows stored before times were kept. */
+  readonly atMs?: number | undefined;
   /** Own messages only: the send did not reach the node. The body is kept so it can be
    * re-read or copied; delivery is not claimed. */
   readonly deliveryFailed?: boolean | undefined;

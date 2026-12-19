@@ -155,6 +155,39 @@ describe('MessagesScreen', () => {
     await waitForFrame(lastFrame, '@mallory[2J');
   });
 
+  it('names a peer row by member display name and handle, not the actor id (#330)', async () => {
+    const api = fakeApi();
+    const existing = conversation('conversation-1');
+    api.listConversations.mockResolvedValue(
+      create(ListConversationsResponseSchema, { conversations: [existing] }),
+    );
+    api.getConversation.mockResolvedValue(
+      create(GetConversationResponseSchema, { conversation: existing }),
+    );
+    const receiveE2ee = vi.fn().mockResolvedValue({
+      rows: [
+        {
+          kind: 'message',
+          id: 'envelope-1',
+          senderLabel: '@actor-alice',
+          body: 'hi there',
+          sentByViewer: false,
+          atMs: new Date(2026, 0, 5, 9, 30).getTime(),
+        },
+      ],
+    });
+
+    const { lastFrame, stdin } = render(
+      <MessagesScreen api={api} isActive receiveE2ee={receiveE2ee} />,
+    );
+    await waitForFrame(lastFrame, '@alice');
+    stdin.write(KEY.enter);
+    const frame = await waitForFrame(lastFrame, 'hi there');
+    expect(frame).toContain('-- Mon, 5 Jan 2026 --');
+    expect(frame).toContain('09:30 Alice (@alice): hi there');
+    expect(frame).not.toContain('@actor-alice');
+  });
+
   it('refuses to send without a vault-backed pipeline, rather than falling back to a plaintext RPC', async () => {
     const api = fakeApi();
     const existing = conversation('conversation-1');

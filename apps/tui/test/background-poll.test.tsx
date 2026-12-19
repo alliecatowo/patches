@@ -346,7 +346,7 @@ describe('TUI #403 background E2EE mailbox polling & durable unread', () => {
         // and clears durable local unread to 0.
         session2.press(KEY.enter);
         const threadFrame = await expectFrame(session2.lastFrame, 'hello while alice is on home');
-        expect(threadFrame).toContain(`@${bobUser.id}: hello while alice is on home`);
+        expect(threadFrame).toContain(`@${bobUser.handle}): hello while alice is on home`);
         expect(node.mailboxesByDevice.get(storedAlice.identity.deviceId)).toEqual([]);
 
         // Returning to list clears badge and leaves conv-journey-d in readOverrideIds.

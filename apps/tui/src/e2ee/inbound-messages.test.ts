@@ -219,4 +219,27 @@ describe('inbound-message vault store', () => {
       VaultCorruptionError,
     );
   });
+
+  it('keeps receive times, and still reads records stored without them (#330)', async () => {
+    const vault = memoryVault();
+    const untimed = { id: 'env-1', senderLabel: '@peer', body: 'old' };
+    // A version-1 record, as written before times were kept.
+    const stored = encodeInboundMessages([untimed]);
+    expect(stored[0]).toBe(1);
+    await vault.putOpaqueRecord(inboundRecordKey('conv'), stored);
+
+    await recordInboundMessages(vault, 'conv', [
+      { id: 'env-2', senderLabel: '@peer', body: 'new', atMs: 1_767_600_000_000 },
+    ]);
+
+    const loaded = await loadInboundMessages(vault, 'conv');
+    expect(loaded).toEqual([
+      untimed,
+      { id: 'env-2', senderLabel: '@peer', body: 'new', atMs: 1_767_600_000_000 },
+    ]);
+    expect(loaded.map((record) => inboundMessageRow(record).atMs)).toEqual([
+      undefined,
+      1_767_600_000_000,
+    ]);
+  });
 });
