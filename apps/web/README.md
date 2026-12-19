@@ -161,4 +161,5 @@ Three ways, all showing `<package version>+<short git sha>` of the build:
 - the browser console prints `patches web 0.1.0+abc1234 (built …)` once on load;
 - devtools: `window.__PATCHES_WEB__` → `{ version, builtAt }`.
 
-The sha is `git rev-parse HEAD` at build time (`CF_PAGES_COMMIT_SHA`/`GITHUB_SHA` win when set by CI).
+The sha is `git rev-parse HEAD` at build time (when set, `PATCHES_WEB_BUILD_SHA` wins, then `CF_PAGES_COMMIT_SHA`, then `GITHUB_SHA`).
+The workflows set `PATCHES_WEB_BUILD_SHA` because GitHub ignores overrides of `GITHUB_SHA`.

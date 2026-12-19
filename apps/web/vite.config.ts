@@ -13,10 +13,11 @@ function buildVersion(): string {
   };
   // Workflows pass PATCHES_WEB_BUILD_SHA: GitHub ignores overrides of its reserved GITHUB_*
   // variables, so under `workflow_run` GITHUB_SHA is the head of main, not the commit built.
+  // `||`, not `??`: a workflow expression that evaluates to nothing sets the variable to ''.
   let sha =
-    process.env['PATCHES_WEB_BUILD_SHA'] ??
-    process.env['CF_PAGES_COMMIT_SHA'] ??
-    process.env['GITHUB_SHA'] ??
+    process.env['PATCHES_WEB_BUILD_SHA'] ||
+    process.env['CF_PAGES_COMMIT_SHA'] ||
+    process.env['GITHUB_SHA'] ||
     '';
   if (sha === '') {
     try {
