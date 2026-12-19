@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import {
   AccountDeletionRequest,
+  AccountExport,
   AuthCode,
   createDataSource,
   encryptAuthCodeDelivery,
@@ -21,6 +22,7 @@ import { AuthCodeEmailDeliveryService } from '../src/jobs/auth-code-email-delive
 import { CleanExpiredNotificationsHandler } from '../src/jobs/handlers/clean-expired-notifications.handler.js';
 import { CleanExpiredTokensHandler } from '../src/jobs/handlers/clean-expired-tokens.handler.js';
 import { CleanExpiredUploadsHandler } from '../src/jobs/handlers/clean-expired-uploads.handler.js';
+import { DeleteExportObjectHandler } from '../src/jobs/handlers/delete-export-object.handler.js';
 import { ExportAccountHandler } from '../src/jobs/handlers/export-account.handler.js';
 import { FederationDeliverHandler } from '../src/jobs/handlers/federation-deliver.handler.js';
 import { ProcessMediaHandler } from '../src/jobs/handlers/process-media.handler.js';
@@ -101,9 +103,9 @@ describe.skipIf(!testDatabaseUrl)('JobRunner (integration, real Postgres)', () =
   function buildRunner(
     overrides: Partial<AppConfigService> = {},
     emailProvider: ConsoleEmailProvider = new ConsoleEmailProvider(),
+    storage: StorageClient = unusedStorage(),
   ): { runner: JobRunner; emailProvider: ConsoleEmailProvider } {
     const config = fakeConfig(overrides);
-    const storage = unusedStorage();
     const authCodeDelivery = new AuthCodeEmailDeliveryService(dataSource, config, emailProvider);
     const dispatcher = new JobDispatcher(
       new SendVerificationEmailHandler(authCodeDelivery),
@@ -117,6 +119,7 @@ describe.skipIf(!testDatabaseUrl)('JobRunner (integration, real Postgres)', () =
       new PurgeAccountHandler(dataSource, storage),
       new RotateE2eeFrankingKeyHandler(dataSource),
       new E2eeRetentionSweepHandler(dataSource),
+      new DeleteExportObjectHandler(storage),
     );
     const runner = new JobRunner(dataSource, dispatcher, config);
     return { runner, emailProvider };
@@ -148,6 +151,7 @@ describe.skipIf(!testDatabaseUrl)('JobRunner (integration, real Postgres)', () =
         new PurgeAccountHandler(dataSource, storage),
         new RotateE2eeFrankingKeyHandler(dataSource),
         failingRetention as unknown as E2eeRetentionSweepHandler,
+        new DeleteExportObjectHandler(storage),
       ),
       config,
     );
@@ -211,6 +215,38 @@ describe.skipIf(!testDatabaseUrl)('JobRunner (integration, real Postgres)', () =
     expect(row.status).toBe('COMPLETED');
     expect(row.completedAt).not.toBeNull();
     expect(row.payload).toEqual({ v: 1, redacted: true });
+  });
+
+  it('deletes a replaced export archive through a follow-up outbox job', async () => {
+    const { actor } = await createTestUser(dataSource.manager, {
+      handle: `export${randomUUID().replaceAll('-', '').slice(0, 12)}`,
+    });
+    const exports = dataSource.getRepository(AccountExport);
+    const prior = await exports.save(exports.create({ actorId: actor.id, status: 'READY' }));
+    const priorKey = `exports/${actor.id}/${prior.id}.tar.gz`;
+    await exports.update({ id: prior.id }, { objectKey: priorKey });
+    const next = await exports.save(exports.create({ actorId: actor.id }));
+    await enqueue('EXPORT_ACCOUNT', { exportId: next.id, actorId: actor.id });
+    const deleteObject = vi.fn().mockResolvedValue(undefined);
+    const { runner } = buildRunner({}, new ConsoleEmailProvider(), {
+      ...unusedStorage(),
+      putObject: () => Promise.resolve(),
+      deleteObject,
+    });
+
+    const runPromise = runner.run();
+    await waitFor(async () => {
+      const row = await dataSource
+        .getRepository(OutboxJob)
+        .findOneBy({ type: 'DELETE_EXPORT_OBJECT' });
+      return row?.status === 'COMPLETED';
+    });
+    runner.requestStop();
+    await runPromise;
+
+    expect(deleteObject).toHaveBeenCalledExactlyOnceWith(priorKey);
+    const expired = await exports.findOneByOrFail({ id: prior.id });
+    expect(expired).toMatchObject({ status: 'EXPIRED', objectKey: null });
   });
 
   it('a job whose handler throws is retried with backoff, then dead-lettered', async () => {

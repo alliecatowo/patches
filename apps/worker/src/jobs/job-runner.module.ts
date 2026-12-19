@@ -6,6 +6,7 @@ import { StorageModule } from '../storage/storage.module.js';
 import { CleanExpiredNotificationsHandler } from './handlers/clean-expired-notifications.handler.js';
 import { CleanExpiredTokensHandler } from './handlers/clean-expired-tokens.handler.js';
 import { CleanExpiredUploadsHandler } from './handlers/clean-expired-uploads.handler.js';
+import { DeleteExportObjectHandler } from './handlers/delete-export-object.handler.js';
 import { ExportAccountHandler } from './handlers/export-account.handler.js';
 import { FederationDeliverHandler } from './handlers/federation-deliver.handler.js';
 import { ProcessMediaHandler } from './handlers/process-media.handler.js';
@@ -31,6 +32,7 @@ import { JobRunner } from './job-runner.js';
     CleanExpiredUploadsHandler,
     FederationDeliverHandler,
     ExportAccountHandler,
+    DeleteExportObjectHandler,
     PurgeAccountHandler,
     RotateE2eeFrankingKeyHandler,
     E2eeRetentionSweepHandler,

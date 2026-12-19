@@ -9,6 +9,7 @@ import {
   ActorPrivacyPrefs,
   Bookmark,
   Credential,
+  enqueueOutboxJobIfAbsent,
   exportAccountPayloadSchema,
   Follow,
   Like,
@@ -124,7 +125,7 @@ export async function buildTarGz(files: readonly ArchiveFile[]): Promise<Buffer>
  *
  * Only one `READY` archive is kept per actor at a time (§204,
  * `ACCOUNT_EXPORT_MAX_READY_ARCHIVES`): once this export becomes `READY`, any other `READY`
- * row for the same actor is expired and its object deleted.
+ * row for the same actor is expired and a `DELETE_EXPORT_OBJECT` job deletes its object.
  */
 @Injectable()
 export class ExportAccountHandler implements JobHandler {
@@ -155,11 +156,6 @@ export class ExportAccountHandler implements JobHandler {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + ACCOUNT_EXPORT_EXPIRES_AFTER_DAYS * 86_400_000);
 
-    // Replaced archives' object keys. Collected inside the transaction but deleted only after
-    // it commits (ADR 0039 rule 1: no third-party network I/O inside a transaction — a DELETE
-    // holds the pooled connection across latency we don't control).
-    const replacedKeys: string[] = [];
-
     await this.dataSource.transaction(async (manager) => {
       await manager
         .getRepository(AccountExport)
@@ -171,26 +167,22 @@ export class ExportAccountHandler implements JobHandler {
         .find({ where: { actorId, status: 'READY' } });
       for (const prior of priorReady) {
         if (prior.id === exportId) continue;
-        if (prior.objectKey !== null) replacedKeys.push(prior.objectKey);
         await manager
           .getRepository(AccountExport)
           .update({ id: prior.id }, { status: 'EXPIRED', objectKey: null });
+        // Clearing `objectKey` drops the last row reference to the archive, so the delete is
+        // made durable in the same transaction. The storage call itself runs in
+        // `DELETE_EXPORT_OBJECT`, outside any transaction (ADR 0039 rule 1), with retries.
+        if (prior.objectKey !== null) {
+          await enqueueOutboxJobIfAbsent(manager, {
+            type: 'DELETE_EXPORT_OBJECT' satisfies JobType,
+            payload: { objectKey: prior.objectKey },
+            availableAt: now,
+            idempotencyKey: `DELETE_EXPORT_OBJECT:${prior.id}`,
+          });
+        }
       }
     });
-
-    // Delete replaced archives' objects only after the transaction commits. The commit clears
-    // each prior row's objectKey first, so the DB never claims an object this step removes; a
-    // failed delete leaves only an orphaned object that nothing references, and the archive
-    // itself is already committed and valid, so we log and move on rather than fail the job.
-    for (const objectKey of replacedKeys) {
-      try {
-        await this.storage.deleteObject(objectKey);
-      } catch {
-        this.logger.warn(
-          JSON.stringify({ exportId, actorId, outcome: 'DELETE_OBJECT_FAILED', objectKey }),
-        );
-      }
-    }
 
     this.logger.log(JSON.stringify({ exportId, actorId, outcome: 'EXPORT_READY' }));
   }

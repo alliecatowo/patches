@@ -136,6 +136,13 @@ export const exportAccountPayloadSchema = z.object({
 });
 export type ExportAccountPayload = z.infer<typeof exportAccountPayloadSchema>;
 
+/** `DELETE_EXPORT_OBJECT`: restricted to the `exports/` prefix so this job type can never
+ * delete media or any other stored object. */
+export const deleteExportObjectPayloadSchema = z
+  .object({ objectKey: z.string().startsWith('exports/').max(1024) })
+  .strict();
+export type DeleteExportObjectPayload = z.infer<typeof deleteExportObjectPayloadSchema>;
+
 /**
  * `PURGE_ACCOUNT` (P14-010, `INITIAL_VISION.md` §197.4). Just `actorId`: unlike
  * `EXPORT_ACCOUNT`, the durable record of *why* this job exists is the
