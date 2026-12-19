@@ -6,6 +6,7 @@ import { api } from '../../api/client.js';
 import { humanizeEnumValue } from '../../lib/enumLabels.js';
 import { formatAbsoluteTime } from '../../lib/format.js';
 import styles from '../AuthForm.module.css';
+import { DmPrivacyStatement } from '../../components/DmNotice.js';
 
 /**
  * `/settings/privacy` (P14-018, spec §196–§197, §203–§204) — the node's published
@@ -109,8 +110,7 @@ export function PrivacySettingsRoute(): JSX.Element {
               </p>
             ) : null}
             <p style={{ color: 'var(--fg-muted)' }}>
-              Direct messages are <strong>end-to-end encrypted</strong>. This node cannot read them,
-              but it can see who you message and when.
+              <DmPrivacyStatement />
             </p>
             {prefs !== undefined && prefs.privacyNoticeVersion < policy.privacyNoticeVersion ? (
               <button
