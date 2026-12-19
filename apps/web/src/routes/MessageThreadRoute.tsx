@@ -30,10 +30,13 @@ import { useConversationsQuery } from '../messages/useConversationsQuery.js';
 import styles from '../messages/ThreadPane.module.css';
 import { E2eeStatusChip } from '../messages/E2eeStatusChip.js';
 import { useQuery } from '@tanstack/react-query';
-import { nextPollDelayMs, POLL_BACKOFF_MAX_MS, WEB_DM_POLL_MS } from '../lib/poll-intervals.js';
+import {
+  nextPollDelayMs,
+  POLL_BACKOFF_MAX_MS,
+  WEB_DM_POLL_MS,
+  WEB_THREAD_MAIL_POLL_MS,
+} from '../lib/poll-intervals.js';
 import { toast } from 'sonner';
-
-const POLL_INTERVAL_MS = 8_000;
 
 /**
  * `/messages/:id` — an E2EE conversation thread rendered inside the two-pane chat shell
@@ -156,7 +159,11 @@ function MessageThread({ conversationId }: { readonly conversationId: string }):
         consecutiveFailures += 1;
       }
       if (cancelled) return;
-      const delay = nextPollDelayMs(consecutiveFailures, POLL_INTERVAL_MS, POLL_BACKOFF_MAX_MS);
+      const delay = nextPollDelayMs(
+        consecutiveFailures,
+        WEB_THREAD_MAIL_POLL_MS,
+        POLL_BACKOFF_MAX_MS,
+      );
       timer = setTimeout(() => void poll(), delay);
     };
     void poll();
