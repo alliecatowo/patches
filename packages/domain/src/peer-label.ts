@@ -11,7 +11,7 @@ export interface LabelledMember {
     | undefined;
 }
 
-/** Shown instead of an actor id no member of the conversation resolves. */
+/** Shown, with the tail of the id, for a sender no member of the conversation resolves. */
 export const UNKNOWN_PEER_LABEL = 'unknown account';
 
 /**
@@ -24,6 +24,9 @@ export function resolvePeerLabel(label: string, members: readonly LabelledMember
   if (!label.startsWith('@')) return label;
   const id = label.slice(1);
   const actor = members.find((member) => member.actor?.id === id)?.actor;
-  if (actor === null || actor === undefined || actor.handle === '') return UNKNOWN_PEER_LABEL;
+  if (actor === null || actor === undefined || actor.handle === '') {
+    // The id's tail keeps two unresolved senders apart (its head is a shared timestamp).
+    return `${UNKNOWN_PEER_LABEL} ${id.slice(-8)}`;
+  }
   return actor.displayName === '' ? `@${actor.handle}` : `${actor.displayName} (@${actor.handle})`;
 }

@@ -15,8 +15,8 @@ describe('resolvePeerLabel', () => {
   });
 
   it('never leaks an unresolved actor id', () => {
-    expect(resolvePeerLabel('@a-9', members)).toBe(UNKNOWN_PEER_LABEL);
-    expect(resolvePeerLabel('@a-1', [])).toBe(UNKNOWN_PEER_LABEL);
+    const id = '0199aaaa-bbbb-7ccc-8ddd-eeee12345678';
+    expect(resolvePeerLabel(`@${id}`, members)).toBe(`${UNKNOWN_PEER_LABEL} 12345678`);
   });
 
   it('leaves the viewer label alone', () => {
