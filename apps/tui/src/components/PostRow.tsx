@@ -9,7 +9,7 @@ import { describeFilteredBy } from '../format/filtered-by.js';
 import { formatRelativeTime } from '../format/relative-time.js';
 import { RichBody } from '../format/rich-text.js';
 import { sanitizeForTerminal } from '../format/sanitize.js';
-import { theme } from '../theme/index.js';
+import { tone, useThemeDefinition } from '../theme/index.js';
 import { usePlainMode } from '../theme/plain-mode.js';
 import { MediaAttachments } from './MediaAttachments.js';
 import { Nameplate } from './Nameplate.js';
@@ -39,6 +39,19 @@ export interface PostRowProps {
 }
 
 /**
+ * Mirrors Chalk/`supports-color` precedence: a non-empty `FORCE_COLOR` wins (`'0'`/`'false'`
+ * disables colour, any other non-empty value enables it); otherwise `NO_COLOR` or `TERM=dumb`
+ * disables colour.
+ */
+function isNoColorEnv(): boolean {
+  const forceColor = process.env.FORCE_COLOR?.trim().toLowerCase();
+  if (forceColor !== undefined && forceColor !== '') {
+    return forceColor === '0' || forceColor === 'false';
+  }
+  return (process.env.NO_COLOR ?? '') !== '' || process.env.TERM === 'dumb';
+}
+
+/**
  * One post in a timeline: author, relative time, body.
  *
  * `wrap="wrap"` (Ink's default) is used deliberately, never `"truncate"` — a
@@ -53,7 +66,28 @@ export function PostRow({
   width,
   expanded = false,
 }: PostRowProps): ReactElement {
+  const themeDefinition = useThemeDefinition();
   const plain = usePlainMode();
+  const noColor = isNoColorEnv();
+  const isMono = themeDefinition.name === 'mono';
+  const stripColor = isMono || noColor;
+  const accentColor = stripColor ? undefined : tone('accent');
+  const mutedColor = stripColor ? undefined : tone('muted');
+  const warnColor = stripColor ? undefined : tone('warn');
+  // True under `mono`, delegated `terminal`, or `NO_COLOR=1` — anywhere `accent`
+  // cannot be painted to distinguish the focused row by colour alone.
+  const isColorlessTheme = accentColor === undefined;
+  const accentProps = accentColor === undefined ? {} : { color: accentColor };
+  const mutedProps = mutedColor === undefined ? {} : { color: mutedColor };
+  const warnProps = warnColor === undefined ? {} : { color: warnColor };
+  const rawNameplate = post.author?.nameplate;
+  const authorNameplate =
+    stripColor && present(rawNameplate)
+      ? { ...rawNameplate, nameColor: '' }
+      : (rawNameplate ?? undefined);
+  const countsColor =
+    present(post.viewerState) && post.viewerState.liked ? accentColor : mutedColor;
+  const countsColorProps = countsColor === undefined ? {} : { color: countsColor };
   const createdAt = toDate(post.createdAt);
   const when = present(createdAt) ? formatRelativeTime(createdAt) : '';
   const handle = post.author?.handle ?? post.author?.id ?? 'unknown';
@@ -96,55 +130,60 @@ export function PostRow({
   return (
     <Box flexDirection="column" flexShrink={0} marginBottom={1} width={width} overflow="hidden">
       {repostAttribution === '' ? null : (
-        <Text color={theme.muted} wrap="truncate-end">
+        <Text {...mutedProps} wrap="truncate-end">
           {repostAttribution}
         </Text>
       )}
       <Box overflow="hidden" flexShrink={0} height={1}>
-        {/* Rich mode marks the selected row with bold + accent alone; plain mode
-            can't rely on colour reaching the terminal, so it gets its own `> `
-            gutter instead (spec table §2.7) — never both, never neither. */}
-        {plain ? <Text>{selected ? '> ' : '  '}</Text> : null}
+        {/* Coloured rich themes mark the selected row with bold + accent alone; plain
+            mode uses a `> ` gutter (spec table §2.7), and colourless themes (`mono`,
+            delegated `terminal`, or `NO_COLOR=1`) render a bold `› ` cursor so keyboard
+            focus stays unmistakable with zero colour. */}
+        {plain ? (
+          <Text>{selected ? '> ' : '  '}</Text>
+        ) : isColorlessTheme ? (
+          <Text bold={selected}>{selected ? '› ' : '  '}</Text>
+        ) : null}
         <Nameplate
           handle={handle}
-          nameplate={post.author?.nameplate ?? undefined}
+          nameplate={authorNameplate}
           bold={selected}
-          fallbackColor={selected ? theme.accent : undefined}
+          fallbackColor={selected ? accentColor : undefined}
         />
         {present(post.community) ? (
-          <Text color={theme.accent}> · c/{sanitizeForTerminal(post.community.name)}</Text>
+          <Text {...accentProps}> · c/{sanitizeForTerminal(post.community.name)}</Text>
         ) : null}
-        {when === '' ? null : <Text color={theme.muted}> · {when}</Text>}
-        {present(post.editedAt) ? <Text color={theme.muted}> · edited</Text> : null}
+        {when === '' ? null : <Text {...mutedProps}> · {when}</Text>}
+        {present(post.editedAt) ? <Text {...mutedProps}> · edited</Text> : null}
         {/* Labels from labelers the viewer subscribes to (spec §200.3/§203) — compact
             bracketed chips after attribution, same header row so no extra height
             budget is needed and they draw identically in plain mode. */}
         {post.labels.length === 0 ? null : (
-          <Text color={theme.muted}>
+          <Text {...mutedProps}>
             {' '}
             {post.labels.map((label) => `[${sanitizeForTerminal(label.value)}]`).join(' ')}
           </Text>
         )}
       </Box>
       {post.deleted ? (
-        <Text color={theme.muted}>[deleted]</Text>
+        <Text {...mutedProps}>[deleted]</Text>
       ) : isFilterCollapsed && !expanded ? (
-        <Text color={theme.muted} wrap="truncate-end">
+        <Text {...mutedProps} wrap="truncate-end">
           {filteredByLine} — press v to expand
         </Text>
       ) : hasWarning && !revealed ? (
-        <Text color={theme.warn} wrap="truncate-end">
+        <Text {...warnProps} wrap="truncate-end">
           ⚠ {sanitizeForTerminal(post.contentWarning)} — press v to reveal
         </Text>
       ) : (
         <>
           {showProvenanceLine ? (
-            <Text color={theme.muted} wrap="truncate-end">
+            <Text {...mutedProps} wrap="truncate-end">
               {filteredByLine}
             </Text>
           ) : null}
           {hasWarning ? (
-            <Text color={theme.warn} wrap="truncate-end">
+            <Text {...warnProps} wrap="truncate-end">
               ⚠ {sanitizeForTerminal(post.contentWarning)}
             </Text>
           ) : null}
@@ -157,20 +196,17 @@ export function PostRow({
           >
             <RichBody text={bodyText} width={bodyWidth} maxRows={bodyMeasurement.rows} />
           </Box>
-          {bodyMeasurement.folded ? <Text color={theme.muted}>… press v to expand</Text> : null}
+          {bodyMeasurement.folded ? <Text {...mutedProps}>… press v to expand</Text> : null}
           <MediaAttachments
             attachments={post.media}
             maxCols={Math.min(40, Math.max(12, (width ?? 40) - 2))}
             inline={selected}
           />
-          {quoted === undefined ? null : <QuotedPost post={quoted} />}
+          {quoted === undefined ? null : <QuotedPost post={quoted} stripColor={stripColor} />}
         </>
       )}
       {present(post.counts) ? (
-        <Text
-          wrap="truncate-end"
-          color={present(post.viewerState) && post.viewerState.liked ? theme.accent : theme.muted}
-        >
+        <Text wrap="truncate-end" {...countsColorProps}>
           {present(post.viewerState) && post.viewerState.liked ? '♥' : '♡'} {post.counts.likes} ·{' '}
           {post.counts.replies} {post.counts.replies === 1 ? 'reply' : 'replies'}
           {post.counts.reposts > 0 ? ` · ↻ ${String(post.counts.reposts)}` : ''}
@@ -198,20 +234,27 @@ export function PostRow({
  * treated the link as a verified, endorsed quote. There is no separate "unverified" branch to
  * render here on purpose.
  */
-function QuotedPost({ post }: { post: Post }): ReactElement {
+function QuotedPost({ post, stripColor }: { post: Post; stripColor: boolean }): ReactElement {
+  const mutedColor = stripColor ? undefined : tone('muted');
+  const mutedProps = mutedColor === undefined ? {} : { color: mutedColor };
   const handle = post.author?.handle ?? post.author?.id ?? 'unknown';
   const isRemote = present(post.author) && !post.author.isLocal;
   const body = post.deleted ? '[deleted]' : post.body === '' ? post.linkUrl : post.body;
+  const rawNameplate = post.author?.nameplate;
+  const quotedNameplate =
+    stripColor && present(rawNameplate)
+      ? { ...rawNameplate, nameColor: '' }
+      : (rawNameplate ?? undefined);
   return (
     <Box flexDirection="column" height={3} flexShrink={0} overflow="hidden" marginTop={1}>
       {/* B-129: the quoted author's nameplate renders here too — a name appears, the
           nameplate appears (§173), same as the row header above. */}
-      <Text color={theme.muted} wrap="truncate-end">
-        ┌ quoted <Nameplate handle={handle} nameplate={post.author?.nameplate ?? undefined} />
+      <Text {...mutedProps} wrap="truncate-end">
+        ┌ quoted <Nameplate handle={handle} nameplate={quotedNameplate} />
         {isRemote ? REMOTE_ORIGIN_SUFFIX : ''}
       </Text>
       <Text wrap="truncate-end">│ {sanitizeForTerminal(body)}</Text>
-      <Text color={theme.muted}>└ Enter opens the thread</Text>
+      <Text {...mutedProps}>└ Enter opens the thread</Text>
     </Box>
   );
 }

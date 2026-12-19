@@ -4,7 +4,7 @@
  * peer-warning copy surfaced with the result.
  */
 import { render } from 'ink-testing-library';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { stripSgr } from './ansi.js';
 import type { ActiveSession } from '../src/auth/session.js';
@@ -14,8 +14,10 @@ import { AccountsScreen } from '../src/screens/AccountsScreen.js';
 import { ENROLLMENT_PEER_WARNING_COPY } from '../src/e2ee/enrollment.js';
 import { DeviceLinkError } from '../src/e2ee/device-link.js';
 import type { PatchesApi } from '../src/api/client.js';
+import { setActiveTheme } from '../src/theme/index.js';
+import { BUILT_IN_THEMES } from '../src/theme/themes/registry.js';
 
-const KEY = { enter: '\r' } as const;
+const KEY = { enter: '\r', escape: '\u001b' } as const;
 
 const session = {
   nodeOrigin: 'patches.test',
@@ -371,5 +373,160 @@ describe('DevicesScreen pending link requests (ADR 0037 §1 step 2)', () => {
       />,
     );
     await waitForFrame(lastFrame, 'cannot approve links');
+  });
+
+  it('does not discard a pending link when Enter is pressed', async () => {
+    const api = devicesApi();
+    const onApproveLink = vi.fn(() => Promise.resolve(undefined));
+    const onDiscardLink = vi.fn(() => Promise.resolve(undefined));
+    const onListPendingLinks = vi.fn(() => Promise.resolve([pendingLink]));
+    const { lastFrame, stdin } = render(
+      <DevicesScreen
+        api={api}
+        session={session}
+        isActive
+        ensureAccessToken={() => Promise.resolve('token-1')}
+        e2eeCapabilityState={5}
+        onListPendingLinks={onListPendingLinks}
+        onApproveLink={onApproveLink}
+        onDiscardLink={onDiscardLink}
+        onBack={() => {}}
+      />,
+    );
+    await waitForFrame(lastFrame, '0001-0002-0003-0004-0005');
+    stdin.write('a');
+    await waitForFrame(lastFrame, 'y approve · n discard · Esc back');
+    stdin.write(KEY.enter);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(onDiscardLink).not.toHaveBeenCalled();
+    expect(onApproveLink).not.toHaveBeenCalled();
+    expect(stripSgr(lastFrame() ?? '')).toContain('Does the code on the other device match?');
+  });
+});
+
+describe('DevicesScreen accessibility and escape-trap fixes', () => {
+  afterEach(() => {
+    setActiveTheme(BUILT_IN_THEMES.patches);
+  });
+
+  it('keeps local state and stays on DevicesScreen when Esc is pressed on offering_wipe', async () => {
+    const api = {
+      ...devicesApi(),
+      revokeDevice: vi.fn(() => Promise.resolve({})),
+    } as unknown as PatchesApi;
+    const onWipeE2ee = vi.fn(() => Promise.resolve(undefined));
+    const onBack = vi.fn();
+    const { lastFrame, stdin } = render(
+      <DevicesScreen
+        api={api}
+        session={session}
+        isActive
+        ensureAccessToken={() => Promise.resolve('token-1')}
+        onWipeE2ee={onWipeE2ee}
+        onBack={onBack}
+      />,
+    );
+    await waitForFrame(lastFrame, 'device-aaa');
+    stdin.write('v');
+    await waitForFrame(lastFrame, 'Revoke device device-aaa?');
+    stdin.write('y');
+    await waitForFrame(lastFrame, 'Revoked device device-aaa');
+    // Dismiss done -> offering_wipe
+    stdin.write(' ');
+    await waitForFrame(lastFrame, 'Also erase THIS computer');
+    stdin.write(KEY.escape);
+    await waitForFrame(lastFrame, 'j/k select · v revoke');
+    expect(onWipeE2ee).not.toHaveBeenCalled();
+    expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it('ignores Esc while enrollment is in flight and catches rejected enrollment promises', async () => {
+    const api = devicesApi();
+    let rejectEnroll: ((error: Error) => void) | undefined;
+    const onEnrollE2ee = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; copy: string }>((_resolve, reject) => {
+          rejectEnroll = reject;
+        }),
+    );
+    const onBack = vi.fn();
+    const { lastFrame, stdin } = render(
+      <DevicesScreen
+        api={api}
+        session={session}
+        isActive
+        ensureAccessToken={() => Promise.resolve('token-1')}
+        e2eeCapabilityState={5}
+        onEnrollE2ee={onEnrollE2ee}
+        onBack={onBack}
+      />,
+    );
+    await waitForFrame(lastFrame, 'device-aaa');
+    stdin.write('e');
+    await waitForFrame(lastFrame, 'Enroll THIS computer');
+    stdin.write('y');
+    await waitForFrame(lastFrame, 'Enrolling this device...');
+
+    stdin.write(KEY.escape);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(onBack).not.toHaveBeenCalled();
+
+    rejectEnroll?.(new Error('vault unavailable'));
+    await waitForFrame(lastFrame, 'vault unavailable');
+
+    // Keys are unlocked again after error; Esc dismisses error instead of staying wedged.
+    stdin.write(KEY.escape);
+    await waitForFrame(lastFrame, 'j/k select · v revoke');
+    expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it('hides the enroll hint once thisDeviceId is already enrolled', async () => {
+    const api = devicesApi();
+    const { lastFrame } = render(
+      <DevicesScreen
+        api={api}
+        session={session}
+        isActive
+        ensureAccessToken={() => Promise.resolve('token-1')}
+        e2eeCapabilityState={5}
+        thisDeviceId="device-aaa"
+        onEnrollE2ee={vi.fn(enrollOutcomeOk())}
+        onBack={() => {}}
+      />,
+    );
+    const frame = await waitForFrame(lastFrame, '(this device)');
+    expect(frame).not.toContain('e enroll this device');
+  });
+
+  it('renders error hint and retries loading devices on r', async () => {
+    const getDeviceRoster = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('down'), { code: 14 }))
+      .mockResolvedValueOnce({
+        roster: undefined,
+        certificates: [
+          {
+            deviceId: 'device-recovered',
+            actorId: 'actor-1',
+            rootGeneration: 1,
+            status: 1,
+          },
+        ],
+      });
+    const api = { target: 'patches.test', getDeviceRoster } as unknown as PatchesApi;
+    const { lastFrame, stdin } = render(
+      <DevicesScreen
+        api={api}
+        session={session}
+        isActive
+        ensureAccessToken={() => Promise.resolve('token-1')}
+        onBack={() => {}}
+      />,
+    );
+    const errFrame = await waitForFrame(lastFrame, 'r retry · Esc back');
+    expect(errFrame).toContain('Check that it is running');
+    stdin.write('r');
+    await waitForFrame(lastFrame, 'device-recovered');
+    expect(getDeviceRoster).toHaveBeenCalledTimes(2);
   });
 });

@@ -2,7 +2,7 @@ import { Box, Text, useInput } from 'ink';
 import type { ReactElement } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
-import { theme } from '../theme/index.js';
+import { useToneProps } from '../theme/index.js';
 import { Loading } from '../components/Loading.js';
 import { NEEDS_AUTHORITY_COPY } from '../e2ee/enrollment.js';
 
@@ -74,6 +74,7 @@ export function LinkThisDeviceScreen({
   onBack,
   pollIntervalMs = 3_000,
 }: LinkThisDeviceScreenProps): ReactElement {
+  const toneColor = useToneProps();
   const [state, setState] = useState<FlowState>({ status: 'choosing' });
   const [nowMs, setNowMs] = useState(() => Date.now());
   const pollingRef = useRef(false);
@@ -157,11 +158,12 @@ export function LinkThisDeviceScreen({
         return;
       }
       if (state.status === 'link-error') {
-        if (key.escape) setState({ status: 'choosing' });
+        if (input === 'r') void startLink();
+        else if (key.escape) setState({ status: 'choosing' });
         return;
       }
       if (state.status === 'confirming-rotate') {
-        if (input === 'y' || key.return) void confirmRotate();
+        if (input === 'y') void confirmRotate();
         else if (input === 'n' || key.escape) setState({ status: 'choosing' });
         return;
       }
@@ -179,13 +181,13 @@ export function LinkThisDeviceScreen({
   if (state.status === 'choosing') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text bold color={theme.accent}>
+        <Text bold {...toneColor('accent')}>
           Link or start a new identity
         </Text>
         <Text wrap="wrap">{NEEDS_AUTHORITY_COPY.summary}</Text>
         <Box flexDirection="column">
           <Text wrap="wrap">l — {NEEDS_AUTHORITY_COPY.link}</Text>
-          <Text wrap="wrap" color={theme.warn}>
+          <Text wrap="wrap" {...toneColor('warn')} bold>
             r — {NEEDS_AUTHORITY_COPY.rotate}
           </Text>
           <Text>c — {NEEDS_AUTHORITY_COPY.cancel}</Text>
@@ -199,19 +201,23 @@ export function LinkThisDeviceScreen({
   if (state.status === 'waiting-link') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text bold color={theme.accent}>
+        <Text bold {...toneColor('accent')}>
           Compare this code
         </Text>
         <Box flexDirection="column" paddingX={1}>
           {sasGroups(state.sas).map((group, index) => (
-            <Text key={index} color={theme.accent} bold>
+            <Text key={index} {...toneColor('accent')} bold>
               {group}
             </Text>
           ))}
         </Box>
         <Text wrap="wrap">{SAS_INSTRUCTION_COPY}</Text>
-        <Text color={theme.muted}>Expires in {formatCountdown(state.expiresAtMs, nowMs)}</Text>
-        <Text color={theme.muted}>Waiting for approval... · Esc cancel</Text>
+        <Text {...toneColor('muted')} dimColor>
+          Expires in {formatCountdown(state.expiresAtMs, nowMs)}
+        </Text>
+        <Text {...toneColor('muted')} dimColor>
+          Waiting for approval... · Esc cancel
+        </Text>
       </Box>
     );
   }
@@ -219,10 +225,12 @@ export function LinkThisDeviceScreen({
   if (state.status === 'link-enrolled') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color={theme.ok} bold>
+        <Text {...toneColor('ok')} bold>
           This device is now linked and enrolled for encrypted messages.
         </Text>
-        <Text color={theme.muted}>Enter/Esc continue</Text>
+        <Text {...toneColor('muted')} dimColor>
+          Enter/Esc continue
+        </Text>
       </Box>
     );
   }
@@ -230,10 +238,12 @@ export function LinkThisDeviceScreen({
   if (state.status === 'link-expired') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color={theme.warn} wrap="wrap">
+        <Text {...toneColor('warn')} bold wrap="wrap">
           That link request expired before it was approved.
         </Text>
-        <Text color={theme.muted}>r retry · Esc back</Text>
+        <Text {...toneColor('muted')} dimColor>
+          r retry · Esc back
+        </Text>
       </Box>
     );
   }
@@ -241,10 +251,12 @@ export function LinkThisDeviceScreen({
   if (state.status === 'link-error') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color={theme.error} wrap="wrap">
+        <Text {...toneColor('error')} bold wrap="wrap">
           {state.message}
         </Text>
-        <Text color={theme.muted}>Esc back</Text>
+        <Text {...toneColor('muted')} dimColor>
+          r retry · Esc back
+        </Text>
       </Box>
     );
   }
@@ -252,10 +264,12 @@ export function LinkThisDeviceScreen({
   if (state.status === 'confirming-rotate') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color={theme.warn} wrap="wrap">
+        <Text {...toneColor('warn')} bold wrap="wrap">
           {NEEDS_AUTHORITY_COPY.rotate}
         </Text>
-        <Text color={theme.muted}>y/Enter start a new identity · n/Esc cancel</Text>
+        <Text {...toneColor('muted')} dimColor>
+          y start a new identity · n/Esc cancel
+        </Text>
       </Box>
     );
   }
@@ -265,24 +279,28 @@ export function LinkThisDeviceScreen({
   if (state.status === 'rotated') {
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color={theme.ok} bold wrap="wrap">
+        <Text {...toneColor('ok')} bold wrap="wrap">
           Started messaging identity generation {String(state.generation)}
           {state.planned
             ? ''
             : ' (unverified reset — your contacts will see a hard identity-change warning until they acknowledge it)'}
           .
         </Text>
-        <Text color={theme.muted}>Enter/Esc continue</Text>
+        <Text {...toneColor('muted')} dimColor>
+          Enter/Esc continue
+        </Text>
       </Box>
     );
   }
 
   return (
     <Box flexDirection="column" gap={1}>
-      <Text color={theme.error} wrap="wrap">
+      <Text {...toneColor('error')} bold wrap="wrap">
         {state.message}
       </Text>
-      <Text color={theme.muted}>Esc back</Text>
+      <Text {...toneColor('muted')} dimColor>
+        Esc back
+      </Text>
     </Box>
   );
 }

@@ -194,7 +194,11 @@ pre-commit hook would be surprising): `lefthook uninstall`.
   rather than booting into an undefined state.
 - **gRPC client can't reach the server.** Confirm `GRPC_HOST`/`GRPC_PORT` match between the
   server's bind config and the TUI/client's target, and confirm the server actually started
-  (check logs) before assuming a network issue.
+  (check logs) before assuming a network issue. `GRPC_HOST` (`127.0.0.1` locally, `0.0.0.0` in
+  container/Fly deployments) governs both the gRPC listener and the HTTP `/healthz` + Connect
+  edge listener (`HTTP_PORT`); if `HTTP_PORT` or `METRICS_PORT` is already in use, the server
+  tears down partially bound listeners and exits non-zero with a port-collision hint instead of
+  staying hung.
 - **Emails never arrive during local testing.** Confirm the app is configured to send via
   Mailpit locally, not Resend, and check the Mailpit web UI (default `http://localhost:8025`
   once the compose service is configured) rather than a real inbox.

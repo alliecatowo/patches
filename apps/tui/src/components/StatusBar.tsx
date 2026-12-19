@@ -3,7 +3,7 @@ import Spinner from 'ink-spinner';
 import type { ReactElement } from 'react';
 
 import { fitHints } from '../format/measure.js';
-import { theme } from '../theme/index.js';
+import { useToneProps, type SemanticColorToken } from '../theme/index.js';
 import { usePlainMode } from '../theme/plain-mode.js';
 
 export type ConnectionState = 'connecting' | 'ready' | 'error';
@@ -59,14 +59,14 @@ function connectionWord(connection: ConnectionState): string {
   }
 }
 
-function connectionColor(connection: ConnectionState): string {
+function connectionTone(connection: ConnectionState): SemanticColorToken {
   switch (connection) {
     case 'ready':
-      return theme.ok;
+      return 'ok';
     case 'connecting':
-      return theme.warn;
+      return 'warn';
     case 'error':
-      return theme.error;
+      return 'error';
   }
 }
 
@@ -86,26 +86,40 @@ export function StatusBar({
   width,
 }: StatusBarProps): ReactElement {
   const plain = usePlainMode();
+  const toneColor = useToneProps();
   const path = breadcrumb.join(plain ? ' > ' : ' › ');
 
   return (
     <Box height={1} flexShrink={0} overflow="hidden" width={width}>
       <Text wrap="truncate-end">
-        <Text color={theme.accent}>{path}</Text>
-        <Text color={theme.muted}> · </Text>
+        <Text {...toneColor('accent')} bold>
+          {path}
+        </Text>
+        <Text {...toneColor('muted')} dimColor>
+          {' '}
+          ·{' '}
+        </Text>
         {refreshing && !plain ? (
-          <Text color={theme.muted}>
+          <Text {...toneColor('muted')} dimColor>
             <Spinner type="dots" />
           </Text>
         ) : (
-          <Text color={connectionColor(connection)}>
+          <Text {...toneColor(connectionTone(connection))} bold={connection === 'error'}>
             {plain ? connectionWord(connection) : connectionGlyph(connection)}
           </Text>
         )}
-        <Text color={theme.muted}> {target}</Text>
-        {handle === undefined ? null : <Text color={theme.accent}> · @{handle}</Text>}
+        <Text {...toneColor('muted')} dimColor>
+          {' '}
+          {target}
+        </Text>
+        {handle === undefined ? null : (
+          <Text {...toneColor('accent')} bold>
+            {' '}
+            · @{handle}
+          </Text>
+        )}
         {unreadCount === undefined || unreadCount === 0 ? null : (
-          <Text color={theme.warn}>
+          <Text {...toneColor('warn')} bold>
             {' '}
             · {plain ? `${String(unreadCount)} unread` : `✉ ${String(unreadCount)}`}
           </Text>
@@ -123,9 +137,10 @@ export interface HintLineProps {
 /** The key-hints row — split out of {@link StatusBar} so a ribbon at row 0 and this row
  * at the bottom can be composited independently (P12-102's budget-neutral layout). */
 export function HintLine({ keys, width }: HintLineProps): ReactElement {
+  const toneColor = useToneProps();
   return (
     <Box height={1} flexShrink={0} overflow="hidden">
-      <Text color={theme.muted} wrap="truncate-end">
+      <Text {...toneColor('muted')} dimColor wrap="truncate-end">
         {fitHints(keys, width)}
       </Text>
     </Box>

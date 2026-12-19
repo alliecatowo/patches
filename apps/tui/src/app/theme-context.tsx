@@ -1,6 +1,7 @@
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useEffect } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 
+import { setActiveTheme } from '../theme/index.js';
 import { BUILT_IN_THEMES } from '../theme/themes/registry.js';
 import type { SemanticColorToken, ThemeDefinition } from '../theme/themes/types.js';
 
@@ -25,6 +26,9 @@ export function ActiveThemeProvider({
   theme: ThemeDefinition;
   children: ReactNode;
 }): ReactElement {
+  useEffect(() => {
+    setActiveTheme(theme);
+  }, [theme]);
   return <ActiveThemeContext.Provider value={theme}>{children}</ActiveThemeContext.Provider>;
 }
 
@@ -34,9 +38,11 @@ export function useActiveTheme(): ThemeDefinition {
 
 /**
  * One semantic colour, or `undefined` when the theme delegates that token to the
- * user's own terminal palette (`null`) — `<Text color={undefined}>` inherits, which is
- * exactly the intent, so callers never need a branch.
+ * user's own terminal palette (`null`) or is monochrome (`mono`) — `<Text color={undefined}>`
+ * inherits without emitting any ANSI colour sequence.
  */
 export function useThemeColor(token: SemanticColorToken): string | undefined {
-  return useActiveTheme().colors[token] ?? undefined;
+  const active = useActiveTheme();
+  if (active.name === 'mono') return undefined;
+  return active.colors[token] ?? undefined;
 }

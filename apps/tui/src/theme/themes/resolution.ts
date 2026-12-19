@@ -9,6 +9,24 @@ export interface ResolveThemeInput {
   readonly envTheme?: string | null;
   readonly localTheme?: string | null;
   readonly actorTheme?: string | null;
+  readonly noColor?: boolean;
+}
+
+function isForceColorEnabled(env: NodeJS.ProcessEnv): boolean {
+  const value = env.FORCE_COLOR?.trim();
+  return value !== undefined && value !== '' && value !== '0' && value.toLowerCase() !== 'false';
+}
+
+/**
+ * True when the environment requests no ANSI colour output (`NO_COLOR` non-empty per
+ * no-color.org, or `TERM=dumb`), unless `FORCE_COLOR` explicitly enables colour (matching
+ * Node.js / Chalk precedence where non-zero `FORCE_COLOR` overrides `NO_COLOR`; `FORCE_COLOR=0`
+ * and `FORCE_COLOR=false` do not enable colour). An empty `NO_COLOR=""` is treated as unset per
+ * spec.
+ */
+export function isNoColorEnv(env: NodeJS.ProcessEnv): boolean {
+  if (isForceColorEnabled(env)) return false;
+  return (env.NO_COLOR !== undefined && env.NO_COLOR !== '') || env.TERM === 'dumb';
 }
 
 export type ThemeResolution =
@@ -41,12 +59,18 @@ function candidate(
 }
 
 /**
- * Pure precedence resolution: --theme > PATCHES_THEME > local account > actor profile > patches.
- * An invalid higher-priority value is returned as an actionable error instead of being bypassed.
+ * Pure precedence resolution: --theme > NO_COLOR/TERM=dumb > PATCHES_THEME > local account >
+ * actor profile > patches. An invalid higher-priority value is returned as an actionable error
+ * instead of being bypassed.
  */
 export function resolveTheme(input: ResolveThemeInput): ThemeResolution {
+  const cli = candidate(input.cliTheme, 'cli', '--theme');
+  if (input.noColor === true && cli === undefined) {
+    return { ok: true, theme: BUILT_IN_THEMES.mono, source: 'env' };
+  }
+
   const selected =
-    candidate(input.cliTheme, 'cli', '--theme') ??
+    cli ??
     candidate(input.envTheme, 'env', 'PATCHES_THEME') ??
     candidate(input.localTheme, 'local', 'local preference') ??
     candidate(input.actorTheme, 'actor', 'actor profile');

@@ -5,7 +5,7 @@ import type { ReactElement } from 'react';
 import type { PatchesApi } from '../api/client.js';
 import { PostList, type PostRowActions } from '../components/PostList.js';
 import { usePaginatedPosts, type PostPage } from '../hooks/usePaginatedPosts.js';
-import { theme } from '../theme/index.js';
+import { useToneProps } from '../theme/index.js';
 
 export interface LocalScreenProps {
   api: PatchesApi;
@@ -28,6 +28,7 @@ export function LocalScreen({
   ensureAccessToken,
   refreshKey = 0,
 }: LocalScreenProps): ReactElement {
+  const toneColor = useToneProps();
   const fetchPage = useCallback(
     async (cursor: string): Promise<PostPage> => {
       const accessToken = ensureAccessToken === undefined ? undefined : await ensureAccessToken();
@@ -59,22 +60,55 @@ export function LocalScreen({
     { isActive: isActive && !loading },
   );
 
+  const showEmptyErrorState = error !== undefined && posts.length === 0 && !loading;
+
   return (
     <Box flexDirection="column">
-      <Text color={theme.accent}>Local</Text>
-      {error === undefined ? null : <Text color={theme.error}>{error.title}</Text>}
-      <Box marginTop={1}>
-        <PostList
-          posts={posts}
-          loading={loading || loadingMore || refreshing}
-          newCount={newCount}
-          hasMore={hasMore}
-          emptyMessage="No local posts yet."
-          loadMoreKeyHint="n / space"
-          isActive={isActive}
-          {...actions}
-        />
-      </Box>
+      <Text {...toneColor('accent')} bold>
+        Local
+      </Text>
+      {showEmptyErrorState ? (
+        <Box flexDirection="column" marginTop={1}>
+          <Text {...toneColor('error')} bold>
+            {error.title}
+          </Text>
+          {error.hint === '' ? null : (
+            <Text {...toneColor('muted')} dimColor>
+              {error.hint}
+            </Text>
+          )}
+          <Text {...toneColor('muted')} dimColor>
+            {refreshing ? 'Retrying…' : 'Press R to retry or q to quit.'}
+          </Text>
+        </Box>
+      ) : (
+        <>
+          {error === undefined ? null : (
+            <>
+              <Text {...toneColor('error')} bold>
+                {error.title}
+              </Text>
+              {error.hint === '' ? null : (
+                <Text {...toneColor('muted')} dimColor>
+                  {error.hint}
+                </Text>
+              )}
+            </>
+          )}
+          <Box marginTop={1}>
+            <PostList
+              posts={posts}
+              loading={loading || loadingMore || refreshing}
+              newCount={newCount}
+              hasMore={hasMore}
+              emptyMessage="No local posts yet."
+              loadMoreKeyHint="n / space"
+              isActive={isActive}
+              {...actions}
+            />
+          </Box>
+        </>
+      )}
     </Box>
   );
 }

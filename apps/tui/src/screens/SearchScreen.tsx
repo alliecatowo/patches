@@ -20,7 +20,12 @@ import {
   type ParsedSearchQuery,
 } from '../search/query-filters.js';
 import { FileRecentQueriesStore, type RecentQueriesStore } from '../search/recent-queries.js';
-import { theme } from '../theme/index.js';
+import { tone, useThemeDefinition, type SemanticColorToken } from '../theme/index.js';
+
+function colorProp(token: SemanticColorToken): { readonly color?: string } {
+  const value = tone(token);
+  return value === undefined ? {} : { color: value };
+}
 
 export interface SearchScreenProps {
   api: PatchesApi;
@@ -106,6 +111,7 @@ export function SearchScreen({
   recentQueriesStore,
 }: SearchScreenProps): ReactElement {
   const content = useContentSize();
+  useThemeDefinition();
   const [query, setQuery] = useState('');
   // Fast typing (and this screen's own tests) can fire several `useInput` calls before
   // React re-renders — reading the `query` state variable inside that same handler
@@ -120,11 +126,35 @@ export function SearchScreen({
     setQuery(next);
   }
   const [status, setStatus] = useState<Status>({ status: 'idle' });
+  // Kept in lockstep with `status` for the same stale-closure reason as `queryRef`:
+  // a fast `Backspace` + character burst while viewing results must flip out of
+  // result-list navigation immediately so the second keystroke edits the query.
+  const statusRef = useRef<Status>({ status: 'idle' });
+  function updateStatus(next: Status): void {
+    statusRef.current = next;
+    setStatus(next);
+  }
   const [mode, setMode] = useState<SearchMode>('people');
   // Same stale-closure hazard as `queryRef` above — two `Tab` presses fired before a
   // re-render both see the same pre-switch `mode`, so a fast double-tap only advances
   // one step instead of two. Kept in lockstep by `switchMode`.
   const modeRef = useRef<SearchMode>('people');
+  // Monotonic request token + mounted flag so cancelling with `Esc`, switching modes
+  // with `Tab`, or starting a new search during a slow RPC discards any late response.
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+    };
+  }, []);
+
+  function isCurrentRequest(requestId: number): boolean {
+    return mountedRef.current && requestIdRef.current === requestId;
+  }
+
   // A fresh search always lands on the top result, the same way the old
   // hand-rolled `selected` reset did — `VirtualList` otherwise keeps the previous
   // selection index across an items change. Reusing its `jump` prop (rather than
@@ -152,12 +182,14 @@ export function SearchScreen({
 
   function recordQuery(trimmed: string): void {
     historyIndexRef.current = -1;
-    void recentQueriesStoreInstance.add(trimmed).then(setRecentQueries);
+    void recentQueriesStoreInstance.add(trimmed).then((updated) => {
+      if (mountedRef.current) setRecentQueries(updated);
+    });
   }
 
-  async function resolveRemoteActor(rawAcct: string): Promise<void> {
+  async function resolveRemoteActor(rawAcct: string, requestId: number): Promise<void> {
     if (ensureAccessToken === undefined) {
-      setStatus({
+      updateStatus({
         status: 'error',
         error: {
           title: 'Sign in to look up a remote account.',
@@ -169,15 +201,17 @@ export function SearchScreen({
       return;
     }
     const acct = rawAcct.startsWith('@') ? rawAcct.slice(1) : rawAcct;
-    setStatus({ status: 'loading' });
+    updateStatus({ status: 'loading' });
     try {
       const accessToken = await ensureAccessToken();
       const response = await api.resolveActor({ acct }, accessToken);
-      setStatus({ status: 'ready', actors: present(response.actor) ? [response.actor] : [] });
+      if (!isCurrentRequest(requestId)) return;
+      updateStatus({ status: 'ready', actors: present(response.actor) ? [response.actor] : [] });
       setResultsNonce((nonce) => nonce + 1);
     } catch (error) {
+      if (!isCurrentRequest(requestId)) return;
       if (grpcStatusCode(error) === GrpcStatus.Unimplemented) {
-        setStatus({
+        updateStatus({
           status: 'error',
           error: {
             title: 'This server does not connect to other servers.',
@@ -188,12 +222,12 @@ export function SearchScreen({
         });
         return;
       }
-      setStatus({ status: 'error', error: describeGrpcError(error, api.target) });
+      updateStatus({ status: 'error', error: describeGrpcError(error, api.target) });
     }
   }
 
-  async function runPostSearch(trimmed: string): Promise<void> {
-    setStatus({ status: 'loading' });
+  async function runPostSearch(trimmed: string, requestId: number): Promise<void> {
+    updateStatus({ status: 'loading' });
     const filter = parseSearchQuery(trimmed);
     // `SearchPostsRequest.query` must be non-blank (server rejects empty/whitespace).
     // A query that was *only* filter tokens (`from:@alice`) still needs something to
@@ -214,10 +248,11 @@ export function SearchScreen({
         },
         accessToken,
       );
+      if (!isCurrentRequest(requestId)) return;
       const posts = hasLocalOnlyFilter(filter)
         ? filterPostsLocally(response.posts, filter)
         : [...response.posts];
-      setStatus({
+      updateStatus({
         status: 'posts',
         posts,
         // A local filter can hide the last page's posts without hiding the
@@ -228,52 +263,60 @@ export function SearchScreen({
         filter,
       });
     } catch (error) {
-      setStatus({ status: 'error', error: describeGrpcError(error, api.target) });
+      if (!isCurrentRequest(requestId)) return;
+      updateStatus({ status: 'error', error: describeGrpcError(error, api.target) });
     }
   }
 
-  async function runTagSearch(trimmed: string): Promise<void> {
-    setStatus({ status: 'loading' });
+  async function runTagSearch(trimmed: string, requestId: number): Promise<void> {
+    updateStatus({ status: 'loading' });
     try {
       const response = await api.searchTags({ query: trimmed, cursor: '', limit: 20 });
-      setStatus({ status: 'tags', tags: [...response.tags] });
+      if (!isCurrentRequest(requestId)) return;
+      updateStatus({ status: 'tags', tags: [...response.tags] });
       setResultsNonce((nonce) => nonce + 1);
     } catch (error) {
-      setStatus({ status: 'error', error: describeGrpcError(error, api.target) });
+      if (!isCurrentRequest(requestId)) return;
+      updateStatus({ status: 'error', error: describeGrpcError(error, api.target) });
     }
   }
 
   async function runSearch(): Promise<void> {
     const trimmed = queryRef.current.trim();
     if (trimmed === '') return;
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
     recordQuery(trimmed);
     if (modeRef.current === 'posts') {
-      await runPostSearch(trimmed);
+      await runPostSearch(trimmed, requestId);
       return;
     }
     if (modeRef.current === 'tags') {
-      await runTagSearch(trimmed);
+      await runTagSearch(trimmed, requestId);
       return;
     }
     if (REMOTE_ACCT_PATTERN.test(trimmed)) {
-      await resolveRemoteActor(trimmed);
+      await resolveRemoteActor(trimmed, requestId);
       return;
     }
-    setStatus({ status: 'loading' });
+    updateStatus({ status: 'loading' });
     try {
       const response = await api.searchActors({ query: trimmed, cursor: '', limit: 20 });
-      setStatus({ status: 'ready', actors: [...response.actors] });
+      if (!isCurrentRequest(requestId)) return;
+      updateStatus({ status: 'ready', actors: [...response.actors] });
       setResultsNonce((nonce) => nonce + 1);
     } catch (error) {
-      setStatus({ status: 'error', error: describeGrpcError(error, api.target) });
+      if (!isCurrentRequest(requestId)) return;
+      updateStatus({ status: 'error', error: describeGrpcError(error, api.target) });
     }
   }
 
   function switchMode(next: SearchMode): void {
     if (next === modeRef.current) return;
+    requestIdRef.current += 1;
     modeRef.current = next;
     setMode(next);
-    setStatus({ status: 'idle' });
+    updateStatus({ status: 'idle' });
     historyIndexRef.current = -1;
   }
 
@@ -287,8 +330,8 @@ export function SearchScreen({
 
   useInput(
     (input, key) => {
-      if (status.status === 'loading') return;
       if (key.escape) {
+        requestIdRef.current += 1;
         onCancel();
         return;
       }
@@ -297,23 +340,31 @@ export function SearchScreen({
         switchMode(MODE_ORDER[(currentIndex + 1) % MODE_ORDER.length] ?? 'people');
         return;
       }
-      // Post and tag results are normal lists (`PostList`/`VirtualList`): they own
-      // j/k/Enter, so this handler steps aside except for leaving and re-editing.
-      if (status.status === 'posts') {
+      const currentStatus = statusRef.current;
+      if (currentStatus.status === 'loading') return;
+
+      const hasActorResults =
+        modeRef.current === 'people' &&
+        currentStatus.status === 'ready' &&
+        currentStatus.actors.length > 0;
+      const hasTagResults =
+        modeRef.current === 'tags' &&
+        currentStatus.status === 'tags' &&
+        currentStatus.tags.length > 0;
+      const hasPostResults =
+        modeRef.current === 'posts' &&
+        currentStatus.status === 'posts' &&
+        currentStatus.posts.length > 0;
+
+      if (hasActorResults || hasTagResults || hasPostResults) {
+        // Movement (same vocabulary as every other list — j/k, arrows, Ctrl+D/U, G)
+        // and `Enter`/row actions belong to the result list (`VirtualList`/`PostList`);
+        // `Backspace`/`Delete` returns focus to query editing across all three modes.
         if (key.backspace || key.delete) {
-          setStatus({ status: 'idle' });
+          historyIndexRef.current = -1;
+          updateStatus({ status: 'idle' });
           updateQuery(queryRef.current.slice(0, -1));
         }
-        return;
-      }
-
-      const actorResults =
-        modeRef.current === 'people' && status.status === 'ready' ? status.actors : [];
-      const tagResults = modeRef.current === 'tags' && status.status === 'tags' ? status.tags : [];
-      if (actorResults.length > 0 || tagResults.length > 0) {
-        // Movement (same vocabulary as every other list — j/k, arrows, Ctrl+D/U, G)
-        // and `Enter` now belong to the result `VirtualList`; typing only edits the
-        // query while there are no results to move through.
         return;
       }
 
@@ -332,22 +383,26 @@ export function SearchScreen({
         return;
       }
       if (key.upArrow) {
+        if (currentStatus.status !== 'idle') updateStatus({ status: 'idle' });
         recallHistory(1);
         return;
       }
       if (key.downArrow) {
+        if (currentStatus.status !== 'idle') updateStatus({ status: 'idle' });
         recallHistory(-1);
         return;
       }
 
       if (key.backspace || key.delete) {
         historyIndexRef.current = -1;
+        if (currentStatus.status !== 'idle') updateStatus({ status: 'idle' });
         updateQuery(queryRef.current.slice(0, -1));
         return;
       }
       if (key.ctrl || key.meta) return;
       if (input.length > 0) {
         historyIndexRef.current = -1;
+        if (currentStatus.status !== 'idle') updateStatus({ status: 'idle' });
         updateQuery(queryRef.current + input);
       }
     },
@@ -355,43 +410,113 @@ export function SearchScreen({
   );
 
   const filterLine = status.status === 'posts' ? filterSummary(status.filter) : undefined;
+  const hasActorResults =
+    mode === 'people' && status.status === 'ready' && status.actors.length > 0;
+  const hasTagResults = mode === 'tags' && status.status === 'tags' && status.tags.length > 0;
+  const hasPostResults = mode === 'posts' && status.status === 'posts' && status.posts.length > 0;
+  const hasListResults = hasActorResults || hasTagResults || hasPostResults;
+
+  const showRecentHint = query === '' && recentQueries.length > 0 && status.status === 'idle';
+  const auxRows =
+    status.status === 'loading' || showRecentHint
+      ? 1
+      : status.status === 'error'
+        ? status.error.hint === ''
+          ? 1
+          : 2
+        : 0;
+  // Chrome around `VirtualList` (header 1 + query 2 + list marginTop 1 + footer 2 = 6)
+  // plus any visible auxiliary line (`recentQueries`, `loading`, or `error`), so the
+  // screen never overflows a narrow 60×20 content region.
+  const listBudget = Math.max(3, content.rows - 6 - auxRows);
+  const footerHint =
+    status.status === 'loading'
+      ? 'Searching… · Tab mode · Esc cancel'
+      : hasActorResults || hasTagResults
+        ? 'j/k select · Enter open · Backspace edit · Tab · Esc'
+        : hasPostResults
+          ? 'j/k · Enter thread · Backspace edit · Tab · Esc'
+          : status.status === 'error'
+            ? 'Enter retry · ↑/↓ recall · Tab/1-3 mode · Esc cancel'
+            : 'Enter search · ↑/↓ recall · Tab/1-3 mode · Esc cancel';
 
   return (
     <Box flexDirection="column">
-      <Box>
-        <Text color={theme.accent}>Search </Text>
-        {MODE_ORDER.map((candidate) => (
-          <Text key={candidate}>
-            <Text color={mode === candidate ? theme.accent : theme.muted} bold={mode === candidate}>
-              [{MODE_LABEL[candidate]}]
-            </Text>
-            <Text> </Text>
+      <Box height={1} flexShrink={0} overflow="hidden">
+        <Text wrap="truncate-end">
+          <Text {...colorProp('accent')} bold>
+            Search{' '}
           </Text>
-        ))}
-        <Text color={theme.muted}>Tab or 1/2/3 switches</Text>
-      </Box>
-      <Box marginTop={1}>
-        <Text color={theme.muted}>query </Text>
-        <Text>
-          {sanitizeForTerminal(query)}
-          <Text color={theme.accent}>█</Text>
+          {MODE_ORDER.map((candidate) => (
+            <Text key={candidate}>
+              <Text
+                {...colorProp(mode === candidate ? 'accent' : 'muted')}
+                bold={mode === candidate}
+                dimColor={mode !== candidate}
+              >
+                {mode === candidate ? `[${MODE_LABEL[candidate]}]` : MODE_LABEL[candidate]}
+              </Text>
+              <Text> </Text>
+            </Text>
+          ))}
+          <Text {...colorProp('muted')} dimColor>
+            Tab/1-3 switches
+          </Text>
         </Text>
       </Box>
-      {query === '' && recentQueries.length > 0 && status.status === 'idle' ? (
-        <Text color={theme.muted}>↑ recalls your last search ({recentQueries.length} saved)</Text>
+      <Box marginTop={1} height={1} flexShrink={0} overflow="hidden">
+        <Text wrap="truncate-end">
+          <Text {...colorProp('muted')} dimColor>
+            query{' '}
+          </Text>
+          <Text>{sanitizeForTerminal(query)}</Text>
+          {hasListResults ? null : <Text {...colorProp('accent')}>█</Text>}
+        </Text>
+      </Box>
+      {showRecentHint ? (
+        <Box height={1} flexShrink={0} overflow="hidden">
+          <Text {...colorProp('muted')} dimColor wrap="truncate-end">
+            ↑ recalls your last search ({recentQueries.length} saved)
+          </Text>
+        </Box>
       ) : null}
-      {status.status === 'loading' ? <Loading label="Searching" /> : null}
-      {status.status === 'error' ? <Text color={theme.error}>{status.error.title}</Text> : null}
+      {status.status === 'loading' ? (
+        <Box height={1} flexShrink={0} overflow="hidden">
+          <Loading label="Searching" />
+        </Box>
+      ) : null}
+      {status.status === 'error' ? (
+        <Box flexDirection="column" flexShrink={0} overflow="hidden">
+          <Box height={1} flexShrink={0} overflow="hidden">
+            <Text {...colorProp('error')} bold wrap="truncate-end">
+              {status.error.title}
+            </Text>
+          </Box>
+          {status.error.hint === '' ? null : (
+            <Box height={1} flexShrink={0} overflow="hidden">
+              <Text {...colorProp('muted')} dimColor wrap="truncate-end">
+                {status.error.hint}
+              </Text>
+            </Box>
+          )}
+        </Box>
+      ) : null}
       {status.status === 'posts' && (
-        <Box marginTop={1} flexDirection="column">
-          {filterLine === undefined ? null : <Text color={theme.muted}>{filterLine}</Text>}
+        <Box marginTop={1} flexDirection="column" flexShrink={0} overflow="hidden">
+          {filterLine === undefined ? null : (
+            <Box height={1} flexShrink={0} overflow="hidden">
+              <Text {...colorProp('muted')} dimColor wrap="truncate-end">
+                {filterLine}
+              </Text>
+            </Box>
+          )}
           <PostList
             posts={status.posts}
             loading={false}
             hasMore={status.hasMore}
             emptyMessage="No posts matched."
             isActive={isActive}
-            chromeRows={filterLine === undefined ? 5 : 6}
+            chromeRows={filterLine === undefined ? 6 : 7}
             {...actions}
           />
         </Box>
@@ -402,28 +527,44 @@ export function SearchScreen({
         // screen's own tests type a query and hit Enter twice back to back with no
         // frame settle between them. Staying mounted keeps the subscription already
         // live long before the result-opening `Enter` needs it.
-        <Box marginTop={1} flexDirection="column">
+        <Box marginTop={1} flexDirection="column" flexShrink={0} overflow="hidden">
           <VirtualList<Actor>
             items={status.status === 'ready' ? status.actors : []}
             keyOf={(actor) => actor.id}
             measure={() => 1}
             width={Math.max(10, content.columns - 4)}
-            budget={Math.max(3, content.rows - 8)}
+            budget={listBudget}
             jump={{ edge: 'top', nonce: resultsNonce }}
             isActive={isActive}
             showPosition={false}
-            empty={status.status === 'ready' ? <Text color={theme.muted}>No matches.</Text> : <></>}
+            empty={
+              status.status === 'ready' ? (
+                <Text {...colorProp('muted')} dimColor>
+                  No matches.
+                </Text>
+              ) : (
+                <></>
+              )
+            }
             renderItem={(actor, state) => (
               <Box height={1} overflow="hidden" flexShrink={0} width={state.width}>
-                <Nameplate
-                  handle={actor.handle}
-                  nameplate={actor.nameplate ?? undefined}
-                  bold={state.selected}
-                  fallbackColor={state.selected ? theme.accent : undefined}
-                />
-                {actor.displayName === '' ? null : (
-                  <Text color={theme.muted}> · {sanitizeForTerminal(actor.displayName)}</Text>
-                )}
+                <Text wrap="truncate-end">
+                  <Text {...colorProp(state.selected ? 'accent' : 'muted')} bold={state.selected}>
+                    {state.selected ? '› ' : '  '}
+                  </Text>
+                  <Nameplate
+                    handle={actor.handle}
+                    nameplate={actor.nameplate ?? undefined}
+                    bold={state.selected}
+                    fallbackColor={state.selected ? tone('accent') : undefined}
+                  />
+                  {actor.displayName === '' ? null : (
+                    <Text {...colorProp('muted')} dimColor>
+                      {' '}
+                      · {sanitizeForTerminal(actor.displayName)}
+                    </Text>
+                  )}
+                </Text>
               </Box>
             )}
             onKey={(_input, key, actor) => {
@@ -437,21 +578,34 @@ export function SearchScreen({
         </Box>
       )}
       {mode === 'tags' && status.status !== 'posts' && (
-        <Box marginTop={1} flexDirection="column">
+        <Box marginTop={1} flexDirection="column" flexShrink={0} overflow="hidden">
           <VirtualList<Tag>
             items={status.status === 'tags' ? status.tags : []}
             keyOf={(tag) => tag.id}
             measure={() => 1}
             width={Math.max(10, content.columns - 4)}
-            budget={Math.max(3, content.rows - 8)}
+            budget={listBudget}
             jump={{ edge: 'top', nonce: resultsNonce }}
             isActive={isActive}
             showPosition={false}
-            empty={status.status === 'tags' ? <Text color={theme.muted}>No matches.</Text> : <></>}
+            empty={
+              status.status === 'tags' ? (
+                <Text {...colorProp('muted')} dimColor>
+                  No matches.
+                </Text>
+              ) : (
+                <></>
+              )
+            }
             renderItem={(tag, state) => (
               <Box height={1} overflow="hidden" flexShrink={0} width={state.width}>
-                <Text bold={state.selected} {...(state.selected ? { color: theme.accent } : {})}>
-                  #{sanitizeForTerminal(tag.displayName === '' ? tag.name : tag.displayName)}
+                <Text
+                  wrap="truncate-end"
+                  bold={state.selected}
+                  {...(state.selected ? colorProp('accent') : {})}
+                >
+                  {state.selected ? '› ' : '  '}#
+                  {sanitizeForTerminal(tag.displayName === '' ? tag.name : tag.displayName)}
                 </Text>
               </Box>
             )}
@@ -465,13 +619,9 @@ export function SearchScreen({
           />
         </Box>
       )}
-      <Box marginTop={1}>
-        <Text color={theme.muted}>
-          {status.status === 'ready' || status.status === 'tags'
-            ? 'j/k select · Enter open · Tab/1-3 mode · Esc cancel'
-            : status.status === 'posts'
-              ? 'j/k · Enter thread · Backspace edit · Tab/1-3 mode · Esc cancel'
-              : 'Enter search · ↑/↓ recall · Tab/1-3 mode · Esc cancel'}
+      <Box marginTop={1} height={1} flexShrink={0} overflow="hidden">
+        <Text {...colorProp('muted')} dimColor wrap="truncate-end">
+          {footerHint}
         </Text>
       </Box>
     </Box>

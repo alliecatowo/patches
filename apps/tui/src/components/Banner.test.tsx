@@ -1,8 +1,48 @@
 import { render } from 'ink-testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { setActiveTheme } from '../theme/index.js';
 import { PlainModeProvider } from '../theme/plain-mode.js';
+import { BUILT_IN_THEMES } from '../theme/themes/registry.js';
 import { Banner, StickyNewCount } from './Banner.js';
+
+function hasColorSgr(frame: string): boolean {
+  let index = 0;
+  while (index < frame.length) {
+    if (frame.codePointAt(index) === 0x1b && frame[index + 1] === '[') {
+      let scan = index + 2;
+      while (
+        scan < frame.length &&
+        (frame[scan] === ';' || (frame[scan]! >= '0' && frame[scan]! <= '9'))
+      ) {
+        scan += 1;
+      }
+      if (frame[scan] === 'm') {
+        const params = frame
+          .slice(index + 2, scan)
+          .split(';')
+          .filter((part) => part !== '')
+          .map(Number);
+        for (const code of params) {
+          if (
+            (code >= 30 && code <= 37) ||
+            (code >= 40 && code <= 47) ||
+            (code >= 90 && code <= 97) ||
+            (code >= 100 && code <= 107) ||
+            code === 38 ||
+            code === 48
+          ) {
+            return true;
+          }
+        }
+        index = scan + 1;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return false;
+}
 
 describe('Banner', () => {
   beforeEach(() => {
@@ -12,6 +52,7 @@ describe('Banner', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    setActiveTheme(BUILT_IN_THEMES.patches);
   });
 
   it('is always exactly one row (the reserved notice row)', () => {
@@ -71,9 +112,23 @@ describe('Banner', () => {
     expect(plainFrame).toContain('offline');
     expect(plainFrame).toContain('Ctrl+R');
   });
+
+  it('emits zero ANSI colour codes under mono theme', () => {
+    setActiveTheme(BUILT_IN_THEMES.mono);
+    const { lastFrame } = render(
+      <Banner title="offline" hint="Check connection." retryAt={undefined} />,
+    );
+    const frame = lastFrame() ?? '';
+    expect(frame).toContain('offline');
+    expect(frame).toContain('Check connection.');
+    expect(hasColorSgr(frame)).toBe(false);
+  });
 });
 
 describe('StickyNewCount', () => {
+  afterEach(() => {
+    setActiveTheme(BUILT_IN_THEMES.patches);
+  });
   it('renders nothing at zero', () => {
     const { lastFrame } = render(<StickyNewCount count={0} />);
     expect(lastFrame()).toBe('');
@@ -100,5 +155,13 @@ describe('StickyNewCount', () => {
     expect(lastFrame()).not.toContain('↑');
     expect(lastFrame()).toContain('2 new');
     expect(lastFrame()).toContain('g g');
+  });
+
+  it('emits zero ANSI colour codes under mono theme', () => {
+    setActiveTheme(BUILT_IN_THEMES.mono);
+    const { lastFrame } = render(<StickyNewCount count={4} />);
+    const frame = lastFrame() ?? '';
+    expect(frame).toContain('4 new');
+    expect(hasColorSgr(frame)).toBe(false);
   });
 });

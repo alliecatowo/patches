@@ -1,11 +1,11 @@
 import type { Post } from '../api/wire/types.js';
-import { Box, Text } from 'ink';
+import { Box, Text, type Key } from 'ink';
 import { useState } from 'react';
 import type { ReactElement } from 'react';
 
 import { useContentSize } from '../app/layout.js';
 import type { ListJump } from '../app/list-movement.js';
-import { theme } from '../theme/index.js';
+import { tone, useThemeDefinition } from '../theme/index.js';
 import { usePlainMode } from '../theme/plain-mode.js';
 import { Loading } from './Loading.js';
 import { measurePostRowHeight } from './post-height.js';
@@ -89,6 +89,19 @@ export interface PostListProps extends PostRowActions {
   chromeRows?: number;
 }
 
+/**
+ * Mirrors Chalk/`supports-color` precedence: a non-empty `FORCE_COLOR` wins (`'0'`/`'false'`
+ * disables colour, any other non-empty value enables it); otherwise `NO_COLOR` or `TERM=dumb`
+ * disables colour.
+ */
+function isNoColorEnv(): boolean {
+  const forceColor = process.env.FORCE_COLOR?.trim().toLowerCase();
+  if (forceColor !== undefined && forceColor !== '') {
+    return forceColor === '0' || forceColor === 'false';
+  }
+  return (process.env.NO_COLOR ?? '') !== '' || process.env.TERM === 'dumb';
+}
+
 export function PostList({
   posts,
   loading,
@@ -119,10 +132,14 @@ export function PostList({
   chromeRows = 2,
 }: PostListProps): ReactElement {
   const content = useContentSize();
+  useThemeDefinition();
   // The viewer's actual mode (P12-128) — quiet measures identically to rich (only
   // plain mode changes body wrapping; quiet just hides other actors' cosmetics), so
   // `usePlainMode()` is the only mode this measurement needs to know.
   const plain = usePlainMode();
+  const noColor = isNoColorEnv();
+  const mutedColor = noColor ? undefined : tone('muted');
+  const okColor = noColor ? undefined : tone('ok');
   // Which `content_warning`-gated posts the viewer has revealed this session — never
   // persisted, never shared across posts (spec: a CW is click-to-reveal per post).
   const [revealed, setRevealed] = useState<ReadonlySet<string>>(new Set());
@@ -141,7 +158,11 @@ export function PostList({
 
   /** Every post key that acts on the selected row. Movement, paging and `Home`/`End`
    * belong to `VirtualList`; this is only the timeline's own verbs. */
-  function handleKey(input: string, _key: unknown, post: Post | undefined): boolean {
+  function handleKey(input: string, key: Key, post: Post | undefined): boolean {
+    // Modifier chords (`Ctrl+R` refresh, `Ctrl+D` DM drawer, `Ctrl+P` palette,
+    // `Ctrl+L`/`Ctrl+B`, Meta+…) belong to the shell or movement layer — never hijack
+    // them as single-letter row actions (`r` reply, `d` delete, `l` like, `b` bookmark).
+    if (key.ctrl || key.meta || key.super || key.hyper) return false;
     if (post === undefined) return false;
     if (input === 'v') {
       if (post.contentWarning !== '' && !revealed.has(post.id)) {
@@ -175,7 +196,11 @@ export function PostList({
   if (posts.length === 0) {
     return (
       <Box>
-        {loading ? <Loading label="Loading" /> : <Text color={theme.muted}>{emptyMessage}</Text>}
+        {loading ? (
+          <Loading label="Loading" />
+        ) : (
+          <Text {...(mutedColor === undefined ? {} : { color: mutedColor })}>{emptyMessage}</Text>
+        )}
       </Box>
     );
   }
@@ -195,7 +220,7 @@ export function PostList({
         positionSuffix={hasMore ? ` · ${loadMoreKeyHint} for more` : ' · — end of the timeline —'}
         positionPrefix={
           newCount > 0 ? (
-            <Text color={theme.ok} wrap="truncate-end">
+            <Text {...(okColor === undefined ? {} : { color: okColor })} wrap="truncate-end">
               ↑ {newCount} new {newCount === 1 ? 'post' : 'posts'}{' '}
             </Text>
           ) : null
@@ -219,6 +244,7 @@ export function PostList({
           />
         )}
         onKey={(input, key, post) => {
+          if (key.ctrl || key.meta || key.super || key.hyper) return false;
           if (key.return) {
             if (post !== undefined) onOpenPost?.(post);
             return true;

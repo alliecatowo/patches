@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import { BUILT_IN_THEMES } from './themes/registry.js';
-import { resolveTheme } from './themes/resolution.js';
+import { isNoColorEnv, resolveTheme } from './themes/resolution.js';
 import type { AnyThemeDefinition, SemanticColorToken } from './themes/types.js';
 
 export type { AnyThemeDefinition, SemanticColorToken, ThemeDefinition } from './themes/types.js';
@@ -48,6 +48,7 @@ function resolveInitialTheme(): AnyThemeDefinition {
   const result = resolveTheme({
     cliTheme: cliThemeFlag(process.argv.slice(2)) ?? null,
     envTheme: process.env.PATCHES_THEME ?? null,
+    noColor: isNoColorEnv(process.env),
   });
   // An invalid CLI/env name falls back to the default here rather than erroring at import
   // time (there is no UI yet to show the message to) — `resolveThemeWithUserThemes` is the
@@ -109,7 +110,35 @@ export function tone(token: SemanticColorToken): string | undefined {
   return value === null ? undefined : value;
 }
 
+/**
+ * Spread-friendly `{ color }` prop for Ink `<Text>`/`<Box>` under `exactOptionalPropertyTypes`:
+ * resolves to `{}` when {@link tone} returns `undefined` (under `mono` or a terminal-delegated
+ * token), avoiding both `color={undefined}` type errors and any ANSI colour sequence.
+ *
+ * Non-hook variant for class components (`ErrorBoundary`) and non-React callers; function
+ * components should prefer {@link useToneProps} so runtime theme changes repaint immediately.
+ */
+export function toneProps(token: SemanticColorToken): { readonly color?: string } {
+  const color = tone(token);
+  return color === undefined ? {} : { color };
+}
+
+/**
+ * Reactive hook variant of {@link toneProps} — subscribes via {@link useThemeDefinition} so a
+ * runtime theme change (`:theme mono`, Preferences preview, saved preference load) repaints the
+ * caller even when an ancestor provider keeps the same `children` reference.
+ */
+export function useToneProps(): (token: SemanticColorToken) => { readonly color?: string } {
+  const definition = useThemeDefinition();
+  return (token: SemanticColorToken): { readonly color?: string } => {
+    if (definition.name === 'mono') return {};
+    const color = definition.colors[token];
+    return color === null ? {} : { color };
+  };
+}
+
 function legacy(token: SemanticColorToken): string {
+  if (activeTheme.name === 'mono') return '';
   return tone(token) ?? LEGACY_FALLBACK[token];
 }
 
@@ -123,10 +152,10 @@ function legacy(token: SemanticColorToken): string {
  *
  * These stay typed as plain `string` (never `undefined`) for compatibility with call sites
  * that were already typed that way — e.g. `function statusColor(status): string` in
- * `app/App.tsx` — before this file grew an engine; they fall back to the pre-engine ANSI name
- * when the active theme delegates a token to the terminal. `border`/`focus` (aliased here as
- * `borderFocus`, P12-025) and the rest of the 13 semantic tokens are included for new call
- * sites; `tone()` is the one that actually goes colourless under `mono`/`terminal`.
+ * `app/App.tsx` — before this file grew an engine. Under `mono`, `legacy()` returns `''` (empty
+ * string, which Ink 7 treats as a no-op so zero ANSI colour codes are emitted); under
+ * `terminal`, delegated `null` tokens still fall back to the pre-engine ANSI names. New
+ * function components should prefer {@link useToneProps} (or {@link tone}/{@link toneProps}).
  */
 export const theme = {
   get accent(): string {

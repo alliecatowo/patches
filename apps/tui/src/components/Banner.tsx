@@ -2,7 +2,7 @@ import { Text } from 'ink';
 import type { ReactElement } from 'react';
 import { useEffect, useState } from 'react';
 
-import { theme } from '../theme/index.js';
+import { useToneProps } from '../theme/index.js';
 import { usePlainMode } from '../theme/plain-mode.js';
 
 export interface BannerProps {
@@ -31,6 +31,7 @@ function secondsUntil(target: number, now: number): number {
  */
 export function Banner({ title, hint, retryAt }: BannerProps): ReactElement {
   const plain = usePlainMode();
+  const toneColor = useToneProps();
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -44,7 +45,7 @@ export function Banner({ title, hint, retryAt }: BannerProps): ReactElement {
   const retryHint = plain ? 'Ctrl+R to retry' : 'Ctrl+R retry';
 
   return (
-    <Text color={theme.error} wrap="truncate-end">
+    <Text {...toneColor('error')} bold wrap="truncate-end">
       {plain ? '' : '● '}
       {title}
       {hint === undefined || hint === '' ? '' : ` ${hint}`}
@@ -74,10 +75,11 @@ export function StickyNewCount({
   clearHint = 'g g',
 }: StickyNewCountProps): ReactElement | null {
   const plain = usePlainMode();
+  const toneColor = useToneProps();
   if (count <= 0) return null;
   const glyph = plain ? '^' : '↑';
   return (
-    <Text color={theme.accent} wrap="truncate-end">
+    <Text {...toneColor('accent')} bold wrap="truncate-end">
       {glyph} {String(count)} new · {clearHint}
     </Text>
   );

@@ -13,7 +13,7 @@ import {
   type EnrollmentCandidate,
 } from '../auth/ssh-enroll.js';
 import type { ActiveSession } from '../auth/session.js';
-import { theme } from '../theme/index.js';
+import { useToneProps } from '../theme/index.js';
 import {
   CREDENTIAL_TYPE_SCHEMA,
   GITHUB_LOGIN_STATUS,
@@ -128,6 +128,11 @@ function describeCredentialRow(credential: Credential): string {
   return `${enumWireName(CREDENTIAL_TYPE_SCHEMA, credential.type)}  ${label}${identifier}`;
 }
 
+function describeActionError(error: unknown, target: string): string {
+  const friendly = describeGrpcError(error, target);
+  return friendly.hint === '' ? friendly.title : `${friendly.title} ${friendly.hint}`;
+}
+
 export function AccountsScreen({
   api,
   env,
@@ -143,11 +148,23 @@ export function AccountsScreen({
   onResendVerification,
   onBack,
 }: AccountsScreenProps): ReactElement {
-  const [state, setState] = useState<CredentialsState>({ status: 'loading' });
+  const toneColor = useToneProps();
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loadOutcome, setLoadOutcome] = useState<
+    { attempt: number; state: CredentialsState } | undefined
+  >(undefined);
+  const state: CredentialsState =
+    loadOutcome !== undefined && loadOutcome.attempt === loadAttempt
+      ? loadOutcome.state
+      : { status: 'loading' };
   const [addFlow, setAddFlow] = useState<AddFlow>({ status: 'idle' });
   const [revokeFlow, setRevokeFlow] = useState<RevokeFlow>({ status: 'idle' });
   const [e2eeFlow, setE2eeFlow] = useState<E2eeFlow>({ status: 'idle' });
   const [selectedCredential, setSelectedCredential] = useState(0);
+
+  function reloadCredentials(): void {
+    setLoadAttempt((value) => value + 1);
+  }
 
   /** B-107: enrollment entry offered only where the node accepts it, and only when this
    * machine has no enrolled device yet (`:devices` owns re-issue and revocation). */
@@ -159,7 +176,13 @@ export function AccountsScreen({
   async function runE2eeEnrollment(): Promise<void> {
     if (onEnrollE2ee === undefined) return;
     setE2eeFlow({ status: 'running' });
-    const outcome = await onEnrollE2ee();
+    let outcome: Awaited<ReturnType<typeof onEnrollE2ee>>;
+    try {
+      outcome = await onEnrollE2ee();
+    } catch (error) {
+      setE2eeFlow({ status: 'error', message: describeActionError(error, api.target) });
+      return;
+    }
     if (outcome.needsAuthority === true) {
       setE2eeFlow({ status: 'idle' });
       onNeedsAuthority?.();
@@ -181,17 +204,25 @@ export function AccountsScreen({
     ensureAccessToken()
       .then((accessToken) => api.listCredentials(accessToken))
       .then((response) => {
-        if (!cancelled) setState({ status: 'ready', credentials: [...response.credentials] });
+        if (!cancelled) {
+          setLoadOutcome({
+            attempt: loadAttempt,
+            state: { status: 'ready', credentials: [...response.credentials] },
+          });
+        }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setState({ status: 'error', error: describeGrpcError(error, api.target) });
+          setLoadOutcome({
+            attempt: loadAttempt,
+            state: { status: 'error', error: describeGrpcError(error, api.target) },
+          });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [api, ensureAccessToken]);
+  }, [api, ensureAccessToken, loadAttempt]);
 
   // Poll GitHub device flow
   useEffect(() => {
@@ -218,7 +249,12 @@ export function AccountsScreen({
             void ensureAccessToken()
               .then((t) => api.listCredentials(t))
               .then((r) => {
-                if (!cancelled) setState({ status: 'ready', credentials: [...r.credentials] });
+                if (!cancelled) {
+                  setLoadOutcome({
+                    attempt: loadAttempt,
+                    state: { status: 'ready', credentials: [...r.credentials] },
+                  });
+                }
               });
           })
           .catch((error: unknown) => {
@@ -236,7 +272,7 @@ export function AccountsScreen({
       cancelled = true;
       clearInterval(timerId);
     };
-  }, [addFlow, api, ensureAccessToken]);
+  }, [addFlow, api, ensureAccessToken, loadAttempt]);
 
   // Poll OIDC device flow
   useEffect(() => {
@@ -263,7 +299,12 @@ export function AccountsScreen({
             void ensureAccessToken()
               .then((t) => api.listCredentials(t))
               .then((r) => {
-                if (!cancelled) setState({ status: 'ready', credentials: [...r.credentials] });
+                if (!cancelled) {
+                  setLoadOutcome({
+                    attempt: loadAttempt,
+                    state: { status: 'ready', credentials: [...r.credentials] },
+                  });
+                }
               });
           })
           .catch((error: unknown) => {
@@ -281,7 +322,7 @@ export function AccountsScreen({
       cancelled = true;
       clearInterval(timerId);
     };
-  }, [addFlow, api, ensureAccessToken]);
+  }, [addFlow, api, ensureAccessToken, loadAttempt]);
 
   async function beginAdd(): Promise<void> {
     let hasGitHub = false;
@@ -389,7 +430,10 @@ export function AccountsScreen({
       });
       const refreshed = await ensureAccessToken();
       const response = await api.listCredentials(refreshed);
-      setState({ status: 'ready', credentials: [...response.credentials] });
+      setLoadOutcome({
+        attempt: loadAttempt,
+        state: { status: 'ready', credentials: [...response.credentials] },
+      });
     } catch (error) {
       setAddFlow({
         status: 'error',
@@ -407,7 +451,7 @@ export function AccountsScreen({
       const refreshed = await ensureAccessToken();
       const response = await api.listCredentials(refreshed);
       const credentials = [...response.credentials];
-      setState({ status: 'ready', credentials });
+      setLoadOutcome({ attempt: loadAttempt, state: { status: 'ready', credentials } });
       setSelectedCredential((index) => Math.min(index, Math.max(credentials.length - 1, 0)));
     } catch (error) {
       setRevokeFlow({ status: 'error', message: describeGrpcError(error, api.target).title });
@@ -417,6 +461,15 @@ export function AccountsScreen({
   useInput(
     (input, key) => {
       if (key.escape) {
+        // Never leave or reset a flow mid-flight while a credential/vault operation is running.
+        if (
+          revokeFlow.status === 'revoking' ||
+          e2eeFlow.status === 'running' ||
+          addFlow.status === 'discovering' ||
+          addFlow.status === 'enrolling'
+        ) {
+          return;
+        }
         if (
           revokeFlow.status === 'confirming' ||
           revokeFlow.status === 'done' ||
@@ -557,6 +610,10 @@ export function AccountsScreen({
         onOpenDevices();
         return;
       }
+      if (input === 'r' && state.status === 'error') {
+        reloadCredentials();
+        return;
+      }
       if (input === 'r' && !session.emailVerified) {
         onResendVerification();
         return;
@@ -578,27 +635,50 @@ export function AccountsScreen({
 
   return (
     <Box flexDirection="column">
-      <Text color={theme.accent}>Account</Text>
-      <Text color={theme.muted}>
+      <Text {...toneColor('accent')} bold>
+        Account
+      </Text>
+      <Text {...toneColor('muted')} dimColor>
         @{session.actor?.handle ?? session.userId} · {session.nodeOrigin}
       </Text>
       {session.emailVerified ? null : (
-        <Text color={theme.warn}>
+        <Text {...toneColor('warn')} bold>
           email unverified — r resend, or run `patches verify &lt;code&gt;`
         </Text>
       )}
       <Box marginTop={1} flexDirection="column">
-        {state.status === 'loading' ? <Text color={theme.muted}>Loading credentials…</Text> : null}
-        {state.status === 'error' ? <Text color={theme.error}>{state.error.title}</Text> : null}
+        {state.status === 'loading' ? (
+          <Text {...toneColor('muted')} dimColor>
+            Loading credentials…
+          </Text>
+        ) : null}
+        {state.status === 'error' ? (
+          <Box flexDirection="column">
+            <Text {...toneColor('error')} bold>
+              {state.error.title}
+            </Text>
+            {state.error.hint === '' ? null : (
+              <Text {...toneColor('muted')} dimColor>
+                {state.error.hint}
+              </Text>
+            )}
+            <Text {...toneColor('muted')} dimColor>
+              r retry · Esc back
+            </Text>
+          </Box>
+        ) : null}
         {state.status === 'ready' && state.credentials.length === 0 ? (
-          <Text color={theme.muted}>No credentials on this account.</Text>
+          <Text {...toneColor('muted')} dimColor>
+            No credentials on this account.
+          </Text>
         ) : null}
         {state.status === 'ready'
           ? state.credentials.map((credential, index) => (
               <Text
                 key={credential.id}
-                color={index === selectedCredential ? theme.accent : theme.muted}
+                {...toneColor(index === selectedCredential ? 'accent' : 'muted')}
                 bold={index === selectedCredential}
+                dimColor={index !== selectedCredential}
               >
                 {index === selectedCredential ? '› ' : '  '}
                 {describeCredentialRow(credential)}
@@ -608,17 +688,29 @@ export function AccountsScreen({
       </Box>
       {revokeFlow.status === 'confirming' ? (
         <Box marginTop={1}>
-          <Text color={theme.warn}>
+          <Text {...toneColor('warn')} bold>
             Revoke {describeCredentialRow(revokeFlow.credential)}? y confirm · n/Esc cancel
           </Text>
         </Box>
       ) : null}
-      {revokeFlow.status === 'revoking' ? <Text color={theme.muted}>Revoking…</Text> : null}
-      {revokeFlow.status === 'done' ? <Text color={theme.ok}>{revokeFlow.message}</Text> : null}
-      {revokeFlow.status === 'error' ? <Text color={theme.error}>{revokeFlow.message}</Text> : null}
+      {revokeFlow.status === 'revoking' ? (
+        <Text {...toneColor('muted')} dimColor>
+          Revoking…
+        </Text>
+      ) : null}
+      {revokeFlow.status === 'done' ? (
+        <Text {...toneColor('ok')} bold>
+          {revokeFlow.message}
+        </Text>
+      ) : null}
+      {revokeFlow.status === 'error' ? (
+        <Text {...toneColor('error')} bold>
+          {revokeFlow.message}
+        </Text>
+      ) : null}
       {addFlow.status === 'choosing_type' ? (
         <Box marginTop={1}>
-          <Text color={theme.muted}>
+          <Text {...toneColor('muted')} dimColor>
             Add: s SSH key{addFlow.hasGitHub ? ' · g GitHub' : ''}
             {addFlow.oidcProviders.length > 0 ? ' · o OIDC' : ''} · Esc cancel
           </Text>
@@ -626,12 +718,15 @@ export function AccountsScreen({
       ) : null}
       {addFlow.status === 'oidc_pick_provider' ? (
         <Box marginTop={1} flexDirection="column">
-          <Text color={theme.muted}>Choose OIDC provider (j/k, Enter):</Text>
+          <Text {...toneColor('muted')} dimColor>
+            Choose OIDC provider (j/k, Enter):
+          </Text>
           {addFlow.providers.map((p, i) => (
             <Text
               key={p.id}
-              color={i === addFlow.selected ? theme.accent : theme.muted}
+              {...toneColor(i === addFlow.selected ? 'accent' : 'muted')}
               bold={i === addFlow.selected}
+              dimColor={i !== addFlow.selected}
             >
               {i === addFlow.selected ? '› ' : '  '}
               {p.displayName}
@@ -643,32 +738,44 @@ export function AccountsScreen({
         <Box marginTop={1} flexDirection="column">
           <Text bold>Link {oauthKind} account</Text>
           <Text>
-            Open: <Text color={theme.accent}>{oauthFlow.verificationUri}</Text>
+            Open:{' '}
+            <Text {...toneColor('accent')} bold>
+              {oauthFlow.verificationUri}
+            </Text>
           </Text>
           <Text>
             Code:{' '}
-            <Text color={theme.accent} bold>
+            <Text {...toneColor('accent')} bold>
               {oauthFlow.userCode}
             </Text>
           </Text>
           {isOauthPolling ? (
-            <Text color={theme.muted}>Waiting for authorisation… Esc to cancel</Text>
+            <Text {...toneColor('muted')} dimColor>
+              Waiting for authorisation… Esc to cancel
+            </Text>
           ) : (
-            <Text color={theme.muted}>Authorise in the browser, then press Enter · Esc cancel</Text>
+            <Text {...toneColor('muted')} dimColor>
+              Authorise in the browser, then press Enter · Esc cancel
+            </Text>
           )}
         </Box>
       ) : null}
       {addFlow.status === 'discovering' ? (
-        <Text color={theme.muted}>Looking for SSH identities…</Text>
+        <Text {...toneColor('muted')} dimColor>
+          Looking for SSH identities…
+        </Text>
       ) : null}
       {addFlow.status === 'picking' ? (
         <Box marginTop={1} flexDirection="column">
-          <Text color={theme.muted}>Pick a key to enroll (j/k, Enter):</Text>
+          <Text {...toneColor('muted')} dimColor>
+            Pick a key to enroll (j/k, Enter):
+          </Text>
           {addFlow.candidates.map((candidate, index) => (
             <Text
               key={candidate.fingerprint}
-              color={index === addFlow.selected ? theme.accent : theme.muted}
+              {...toneColor(index === addFlow.selected ? 'accent' : 'muted')}
               bold={index === addFlow.selected}
+              dimColor={index !== addFlow.selected}
             >
               {index === addFlow.selected ? '› ' : '  '}
               {describeCandidate(candidate)}
@@ -676,49 +783,67 @@ export function AccountsScreen({
           ))}
         </Box>
       ) : null}
-      {addFlow.status === 'enrolling' ? <Text color={theme.muted}>Enrolling…</Text> : null}
-      {addFlow.status === 'done' ? <Text color={theme.ok}>{addFlow.message}</Text> : null}
-      {addFlow.status === 'error' ? <Text color={theme.error}>{addFlow.message}</Text> : null}
+      {addFlow.status === 'enrolling' ? (
+        <Text {...toneColor('muted')} dimColor>
+          Enrolling…
+        </Text>
+      ) : null}
+      {addFlow.status === 'done' ? (
+        <Text {...toneColor('ok')} bold>
+          {addFlow.message}
+        </Text>
+      ) : null}
+      {addFlow.status === 'error' ? (
+        <Text {...toneColor('error')} bold>
+          {addFlow.message}
+        </Text>
+      ) : null}
       <Box marginTop={1} flexDirection="column">
         {e2eeEnrolledDeviceId !== undefined ? (
-          <Text color={theme.muted}>
+          <Text {...toneColor('muted')} dimColor>
             Encrypted-messaging device enrolled here ({e2eeEnrolledDeviceId}) — D devices
           </Text>
         ) : e2eeEnrollAvailable ? (
-          <Text color={theme.muted}>This device is not enrolled for encrypted messages yet.</Text>
+          <Text {...toneColor('muted')} dimColor>
+            This device is not enrolled for encrypted messages yet.
+          </Text>
         ) : null}
         {e2eeFlow.status === 'confirming' ? (
           <>
-            <Text color={theme.warn} wrap="wrap">
+            <Text {...toneColor('warn')} bold wrap="wrap">
               Enroll THIS computer as an encrypted-messaging device? Its keys are generated here and
               never leave it; the account’s device list gains one entry.
             </Text>
-            <Text color={theme.muted}>y/Enter enroll · n/Esc cancel</Text>
+            <Text {...toneColor('muted')} dimColor>
+              y/Enter enroll · n/Esc cancel
+            </Text>
           </>
         ) : null}
         {e2eeFlow.status === 'running' ? (
-          <Text color={theme.muted}>Enrolling this device…</Text>
+          <Text {...toneColor('muted')} dimColor>
+            Enrolling this device…
+          </Text>
         ) : null}
         {e2eeFlow.status === 'done' ? (
           <>
-            <Text color={theme.ok} wrap="wrap">
+            <Text {...toneColor('ok')} bold wrap="wrap">
               {e2eeFlow.message}
             </Text>
             {e2eeFlow.peerWarning !== undefined ? (
-              <Text color={theme.warn} wrap="wrap">
+              <Text {...toneColor('warn')} bold wrap="wrap">
                 {e2eeFlow.peerWarning}
               </Text>
             ) : null}
           </>
         ) : null}
         {e2eeFlow.status === 'error' ? (
-          <Text color={theme.error} wrap="wrap">
+          <Text {...toneColor('error')} bold wrap="wrap">
             {e2eeFlow.message}
           </Text>
         ) : null}
       </Box>
       <Box marginTop={1}>
-        <Text color={theme.muted}>
+        <Text {...toneColor('muted')} dimColor>
           a add credential · v revoke · j/k select
           {onOpenDevices !== undefined ? ' · D devices' : ''}
           {e2eeEnrollAvailable ? ' · e encrypt device' : ''} · x log out · Esc back
