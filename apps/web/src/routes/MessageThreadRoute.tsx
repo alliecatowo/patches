@@ -368,6 +368,7 @@ function MessageThread({ conversationId }: { readonly conversationId: string }):
           ) : (
             <MessageList
               rows={rows}
+              members={conversation?.members ?? []}
               initialUnreadCount={mergeUnread(
                 conversation?.unreadCount ?? 0,
                 localUnread.get(conversationId),

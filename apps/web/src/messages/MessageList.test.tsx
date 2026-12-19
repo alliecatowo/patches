@@ -43,4 +43,16 @@ describe('MessageList', () => {
     render(<MessageList rows={[messageRow('m1', 'violet', 'hi', false)]} initialUnreadCount={0} />);
     expect(screen.getByRole('log', { name: 'Messages' })).toBeInTheDocument();
   });
+
+  it('names a peer by member display name and handle, never the actor id (#330)', () => {
+    render(
+      <MessageList
+        rows={[messageRow('m1', '@actor-1', 'hi', false)]}
+        initialUnreadCount={0}
+        members={[{ actor: { id: 'actor-1', handle: 'violet', displayName: 'Violet' } }]}
+      />,
+    );
+    expect(screen.getByText('Violet (@violet)')).toBeInTheDocument();
+    expect(screen.queryByText('@actor-1')).not.toBeInTheDocument();
+  });
 });

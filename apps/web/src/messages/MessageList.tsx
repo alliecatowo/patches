@@ -1,3 +1,4 @@
+import { resolvePeerLabel, type LabelledMember } from '@patches/domain';
 import { type JSX, useEffect, useRef, useState } from 'react';
 
 import { ConversationsIllustration, EmptyState } from '../components/ui/index.js';
@@ -13,6 +14,8 @@ export interface MessageListProps {
    */
   readonly initialUnreadCount: number;
   readonly emptyLabel?: string;
+  /** Conversation members (including departed ones), used to name peers. */
+  readonly members?: readonly LabelledMember[];
 }
 
 interface RenderGroup {
@@ -55,6 +58,7 @@ export function MessageList({
   rows,
   initialUnreadCount,
   emptyLabel,
+  members = [],
 }: MessageListProps): JSX.Element {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [pendingNew, setPendingNew] = useState(0);
@@ -119,7 +123,7 @@ export function MessageList({
               Unread
             </div>
           ) : null}
-          <MessageGroup group={group} />
+          <MessageGroup group={group} members={members} />
         </div>
       ))}
       {pendingNew > 0 ? (
@@ -139,12 +143,18 @@ export function MessageList({
   );
 }
 
-function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
+function MessageGroup({
+  group,
+  members,
+}: {
+  group: RenderGroup;
+  members: readonly LabelledMember[];
+}): JSX.Element {
   if (group.rows[0]?.kind !== 'message') {
     return (
       <>
         {group.rows.map((row) => (
-          <NonMessageRow key={row.id} row={row} />
+          <NonMessageRow key={row.id} row={row} members={members} />
         ))}
       </>
     );
@@ -152,7 +162,9 @@ function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
   const lastIndex = group.rows.length - 1;
   return (
     <div className={`${styles['group']} ${group.mine ? styles['groupMine'] : ''}`}>
-      {!group.mine ? <p className={styles['groupLabel']}>{group.senderLabel}</p> : null}
+      {!group.mine ? (
+        <p className={styles['groupLabel']}>{resolvePeerLabel(group.senderLabel, members)}</p>
+      ) : null}
       {group.rows.map((row, index) =>
         row.kind === 'message' ? (
           <p
@@ -174,21 +186,30 @@ function MessageGroup({ group }: { group: RenderGroup }): JSX.Element {
   );
 }
 
-function NonMessageRow({ row }: { row: InboxRow }): JSX.Element {
+function NonMessageRow({
+  row,
+  members,
+}: {
+  row: InboxRow;
+  members: readonly LabelledMember[];
+}): JSX.Element {
   if (row.kind === 'unverifiable') {
     return (
       <div className={styles['systemRow']}>
-        <p>A message from {row.senderLabel} could not be verified and is not shown.</p>
+        <p>
+          A message from {resolvePeerLabel(row.senderLabel, members)} could not be verified and is
+          not shown.
+        </p>
       </div>
     );
   }
   if (row.kind === 'history') {
     return (
       <div className={styles['systemRow']}>
-        <p>History re-delivered by {row.fromLabel}:</p>
+        <p>History re-delivered by {resolvePeerLabel(row.fromLabel, members)}:</p>
         {row.entries.map((entry, index) => (
           <p key={index}>
-            {entry.senderLabel}: {entry.body}
+            {resolvePeerLabel(entry.senderLabel, members)}: {entry.body}
           </p>
         ))}
       </div>

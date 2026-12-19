@@ -55,6 +55,8 @@ export {
   MAX_LABELER_SUBSCRIPTIONS_PER_ACTOR,
 } from './limits.js';
 
+export { resolvePeerLabel, UNKNOWN_PEER_LABEL } from './peer-label.js';
+export type { LabelledMember } from './peer-label.js';
 export { containsUnsafeBytes, sanitizeText, utf8ByteLength } from './sanitize.js';
 export type { SanitizeTextOptions } from './sanitize.js';
 

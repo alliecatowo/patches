@@ -4,6 +4,7 @@ import { ConnectError } from '@connectrpc/connect';
 import {
   mayDescribeAsEndToEndEncrypted,
   requiredConversationDisclosure,
+  resolvePeerLabel,
   type ConversationSecurityMode as DomainConversationSecurityMode,
 } from '@patches/domain';
 import { CONVERSATION_SECURITY_MODE, E2EE_GROUP_CHANGE_KIND } from '../api/wire/enums.js';
@@ -739,6 +740,8 @@ export function MessagesScreen({
   const e2eeThreadOpen =
     view === 'thread' && isE2eeConversation(selectedConversation) && conversationId !== '';
   const peerId = peerActorIdOf(selectedConversation, viewerActorId);
+  const peerLabel = (label: string): string =>
+    resolvePeerLabel(label, selectedConversation?.members ?? []);
   const canCheckSecurity =
     e2eeThreadOpen &&
     peerId !== undefined &&
@@ -1319,7 +1322,9 @@ export function MessagesScreen({
             if (row.kind === 'message') {
               return (
                 <Text key={row.id}>
-                  <Text color={theme.muted}>{sanitizeForTerminal(row.senderLabel)}: </Text>
+                  <Text color={theme.muted}>
+                    {sanitizeForTerminal(peerLabel(row.senderLabel))}:{' '}
+                  </Text>
                   {sanitizeForTerminal(row.body)}
                   {row.deliveryFailed === true ? (
                     <Text color={theme.error}> · not delivered</Text>
@@ -1330,7 +1335,7 @@ export function MessagesScreen({
             if (row.kind === 'unverifiable') {
               return (
                 <Text key={row.id} color={theme.muted} wrap="wrap">
-                  {unverifiableMessageCopy(sanitizeForTerminal(row.senderLabel))}
+                  {unverifiableMessageCopy(sanitizeForTerminal(peerLabel(row.senderLabel)))}
                 </Text>
               );
             }
@@ -1351,13 +1356,15 @@ export function MessagesScreen({
             return (
               <Box key={row.id} flexDirection="column">
                 <Text color={theme.muted} wrap="wrap">
-                  Re-delivered history from {sanitizeForTerminal(row.fromLabel)} — provenance not
-                  independently verified.
+                  Re-delivered history from {sanitizeForTerminal(peerLabel(row.fromLabel))} —
+                  provenance not independently verified.
                 </Text>
                 {row.entries.map((entry, index) => (
                   <Text key={`${row.id}:${String(index)}`}>
                     {'  '}
-                    <Text color={theme.muted}>{sanitizeForTerminal(entry.senderLabel)}: </Text>
+                    <Text color={theme.muted}>
+                      {sanitizeForTerminal(peerLabel(entry.senderLabel))}:{' '}
+                    </Text>
                     {sanitizeForTerminal(entry.body)}
                   </Text>
                 ))}
@@ -1373,7 +1380,7 @@ export function MessagesScreen({
             .filter(([, edge]) => edge.expiryMs > drainTickMs)
             .map(([deviceId, edge]) => (
               <Text key={deviceId} color={theme.muted}>
-                @{edge.senderActorId} is typing…
+                {sanitizeForTerminal(peerLabel(`@${edge.senderActorId}`))} is typing…
               </Text>
             ))}
           <Box marginTop={1}>
