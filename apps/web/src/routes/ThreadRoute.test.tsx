@@ -59,8 +59,11 @@ vi.mock('../hooks/useSession.js', () => ({
   useSession: () => mockUseSession(),
 }));
 
+// Hoisted so the (eagerly evaluated) `vi.mock` factory below can reference it.
+const mockToastError = vi.hoisted(() => vi.fn());
+
 vi.mock('sonner', () => ({
-  toast: Object.assign(vi.fn(), { error: vi.fn() }),
+  toast: Object.assign(vi.fn(), { error: mockToastError }),
 }));
 
 function renderThread(): ReturnType<typeof render> {
@@ -76,6 +79,40 @@ function renderThread(): ReturnType<typeof render> {
   );
   return render(tree);
 }
+
+interface FakeCreatePostServer {
+  handler: (...args: unknown[]) => Promise<{ post?: { id: string } }>;
+  /** Posts the fake server has committed, keyed by `clientRequestId`. */
+  committed: Map<string, { id: string; body: string }>;
+  /** `clientRequestId` of every call, in order. */
+  keys: string[];
+}
+
+/** Fake `CreatePost` honouring the server's `(author, clientRequestId)` idempotency (spec
+ * §45, `post.service.ts`): a repeated key returns the original post. The first
+ * `lostResponses` calls commit the post but their response is lost (#718). */
+function fakeCreatePostServer(lostResponses: number): FakeCreatePostServer {
+  const committed = new Map<string, { id: string; body: string }>();
+  const keys: string[] = [];
+  let toLose = lostResponses;
+  const handler = (...args: unknown[]): Promise<{ post?: { id: string } }> => {
+    const request = args[0] as { clientRequestId: string; body: string };
+    keys.push(request.clientRequestId);
+    let post = committed.get(request.clientRequestId);
+    if (post === undefined) {
+      post = { id: `reply-${String(committed.size + 1)}`, body: request.body };
+      committed.set(request.clientRequestId, post);
+    }
+    if (toLose > 0) {
+      toLose -= 1;
+      return Promise.reject(new ConnectError('response lost', Code.Unavailable));
+    }
+    return Promise.resolve({ post: { id: post.id } });
+  };
+  return { handler, committed, keys };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 describe('ThreadRoute', () => {
   const mockPost: Post = {
@@ -366,6 +403,131 @@ describe('ThreadRoute', () => {
     const textarea = screen.getByPlaceholderText('Post your reply…');
     fireEvent.change(textarea, { target: { value: 'No stuck attachment' } });
     expect(screen.getByRole('button', { name: 'Reply' })).toBeEnabled();
+  });
+
+  it('reuses the clientRequestId when retrying a reply after a lost response, creating exactly one post (#718)', async () => {
+    mockUseSession.mockReturnValue({
+      actor: { id: 'actor-2', handle: 'bob', displayName: 'Bob' } as unknown as Actor,
+    });
+    const server = fakeCreatePostServer(1);
+    mockCreatePost.mockImplementation(server.handler);
+    mockToastError.mockClear();
+
+    renderThread();
+    expect(await screen.findByText('Root post in thread')).toBeInTheDocument();
+
+    const textarea = screen.getByPlaceholderText('Post your reply…');
+    fireEvent.change(textarea, { target: { value: 'Reply once' } });
+    const replyBtn = screen.getByRole('button', { name: 'Reply' });
+    fireEvent.click(replyBtn);
+
+    // Committed server-side, but the response was lost: the viewer sees an error and the
+    // draft is kept.
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(1));
+    expect(server.committed.size).toBe(1);
+    expect(textarea).toHaveValue('Reply once');
+    await waitFor(() => expect(replyBtn).toBeEnabled());
+
+    fireEvent.click(replyBtn);
+    // Success clears the composer.
+    await waitFor(() => expect(textarea).toHaveValue(''));
+
+    expect(mockCreatePost).toHaveBeenCalledTimes(2);
+    expect(server.keys).toHaveLength(2);
+    expect(server.keys[0]).toMatch(UUID);
+    expect(server.keys[1]).toBe(server.keys[0]);
+    expect(server.committed.size).toBe(1);
+  });
+
+  it('allocates a new clientRequestId for a changed reply and for each new reply after success (#718)', async () => {
+    mockUseSession.mockReturnValue({
+      actor: { id: 'actor-2', handle: 'bob', displayName: 'Bob' } as unknown as Actor,
+    });
+    const server = fakeCreatePostServer(1);
+    mockCreatePost.mockImplementation(server.handler);
+    mockToastError.mockClear();
+
+    renderThread();
+    expect(await screen.findByText('Root post in thread')).toBeInTheDocument();
+
+    const textarea = screen.getByPlaceholderText('Post your reply…');
+    const replyBtn = screen.getByRole('button', { name: 'Reply' });
+
+    // Attempt 1: response lost.
+    fireEvent.change(textarea, { target: { value: 'First wording' } });
+    fireEvent.click(replyBtn);
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(replyBtn).toBeEnabled());
+
+    // Attempt 2: edited before resubmitting — a distinct submission, fresh key.
+    fireEvent.change(textarea, { target: { value: 'Second wording' } });
+    fireEvent.click(replyBtn);
+    await waitFor(() => expect(textarea).toHaveValue(''));
+
+    // Attempt 3: same text as an earlier reply, but typed after a confirmed post — still a
+    // new submission, so it must not collapse onto the previous one.
+    fireEvent.change(textarea, { target: { value: 'Second wording' } });
+    // `onSuccess` awaits query invalidation, so the mutation stays pending a moment longer.
+    await waitFor(() => expect(replyBtn).toBeEnabled());
+    fireEvent.click(replyBtn);
+    await waitFor(() => expect(mockCreatePost).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(textarea).toHaveValue(''));
+
+    expect(server.keys).toHaveLength(3);
+    for (const key of server.keys) expect(key).toMatch(UUID);
+    expect(new Set(server.keys).size).toBe(3);
+    expect([...server.committed.values()].map((p) => p.body)).toEqual([
+      'First wording',
+      'Second wording',
+      'Second wording',
+    ]);
+  });
+
+  it('allocates a new clientRequestId when only the reply target changes before resubmitting (#718)', async () => {
+    mockUseSession.mockReturnValue({
+      actor: { id: 'actor-2', handle: 'bob', displayName: 'Bob' } as unknown as Actor,
+    });
+    const reply = {
+      ...mockPost,
+      id: 'reply-9',
+      body: 'A nested reply',
+      author: {
+        ...mockPost.author,
+        id: 'actor-3',
+        handle: 'carol',
+        displayName: 'Carol',
+      } as unknown as Actor,
+    } as unknown as Post;
+    mockListReplies.mockResolvedValue({
+      posts: [reply],
+      page: { hasMore: false, nextCursor: '' },
+    });
+    const server = fakeCreatePostServer(1);
+    mockCreatePost.mockImplementation(server.handler);
+    mockToastError.mockClear();
+
+    renderThread();
+    expect(await screen.findByText('A nested reply')).toBeInTheDocument();
+
+    const textarea = screen.getByPlaceholderText('Post your reply…');
+    const replyBtn = screen.getByRole('button', { name: 'Reply' });
+    fireEvent.change(textarea, { target: { value: 'Same words' } });
+    fireEvent.click(replyBtn);
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(replyBtn).toBeEnabled());
+
+    // Same body, different parent: a distinct submission, so reusing the key would make the
+    // server hand back the root-post reply instead of replying to carol.
+    fireEvent.click(screen.getByRole('button', { name: /Reply to @carol/ }));
+    fireEvent.click(replyBtn);
+    await waitFor(() => expect(textarea).toHaveValue(''));
+
+    expect(server.keys).toHaveLength(2);
+    expect(server.keys[1]).toMatch(UUID);
+    expect(server.keys[1]).not.toBe(server.keys[0]);
+    expect(mockCreatePost).toHaveBeenLastCalledWith(
+      expect.objectContaining({ body: 'Same words', inReplyToId: 'reply-9' }),
+    );
   });
 
   it('aborts any still-uploading attachment on unmount (B-172)', async () => {

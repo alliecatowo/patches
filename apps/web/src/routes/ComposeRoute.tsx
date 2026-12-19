@@ -24,6 +24,7 @@ import {
   findMentionTrigger,
   type MentionTrigger,
 } from '../lib/mentionTrigger.js';
+import { useRetryRequestKey } from '../lib/retryRequestKey.js';
 import styles from './ComposeRoute.module.css';
 
 const MAX_MEDIA = 4;
@@ -260,6 +261,8 @@ export function ComposeRoute(): JSX.Element {
     }, 0);
   };
 
+  const requestKey = useRetryRequestKey();
+
   // B-164: navigating away from `/compose` (e.g. the browser back button) before this
   // resolves must not later clear the draft and redirect out from under whatever screen
   // the viewer moved to — distinct from `uploadControllersRef`'s own abort-on-unmount
@@ -278,23 +281,24 @@ export function ComposeRoute(): JSX.Element {
           { signal },
         );
       }
-      return await api.posts.createPost(
-        {
-          clientRequestId: crypto.randomUUID(),
-          body,
-          linkUrl: '',
-          visibility: PostVisibility.PUBLIC,
-          inReplyToId: replyTo,
-          mediaIds,
-          contentWarning: cwEnabled ? contentWarning : '',
-          quotedPostId: quoteId,
-          communityId: '',
-          quotePolicy: QuotePolicy.ANYONE,
-        },
-        { signal },
-      );
+      const request = {
+        body,
+        linkUrl: '',
+        visibility: PostVisibility.PUBLIC,
+        inReplyToId: replyTo,
+        mediaIds,
+        contentWarning: cwEnabled ? contentWarning : '',
+        quotedPostId: quoteId,
+        communityId: '',
+        quotePolicy: QuotePolicy.ANYONE,
+      };
+      // #718: an unchanged retry (e.g. after a lost response) reuses the key so the
+      // server's idempotency returns the already-created post instead of a duplicate.
+      const clientRequestId = requestKey.keyFor(JSON.stringify(request));
+      return await api.posts.createPost({ clientRequestId, ...request }, { signal });
     },
     onSuccess: (response) => {
+      requestKey.release();
       try {
         window.localStorage.removeItem(draftKey);
       } catch {
