@@ -145,9 +145,12 @@ verification".
 Three differences from plain `pnpm verify` (`turbo run test`/`typecheck` with turbo's
 defaults), each earned by a reproduced failure, not a guess:
 
-- **`--affected`** limits typecheck/test to packages changed since `origin/main` (plus their
-  dependents) instead of all 30+ workspaces. This is the actual speed lever — a typical
-  single-package change only re-runs a handful of tasks instead of the whole monorepo.
+- **Affected-only selection** limits typecheck/test/lint to packages changed by the commits in
+  `origin/main...HEAD` (plus their dependents) instead of all 30+ workspaces. This is the actual
+  speed lever. `scripts/prepush-verify.sh` uses a `--filter='...[origin/main...HEAD]'` range, not
+  `--affected`, because `--affected` also counts uncommitted and untracked files, which in a
+  shared worktree belong to someone else (#386). The selected tasks still run against the
+  working tree, so dirty files _inside_ an affected package can still fail a push.
 - **`--concurrency=4`** bounds how many packages' typecheck/test tasks turbo runs at once, so
   their vitest worker pools don't pile on top of each other (each vitest project also caps
   itself at `maxWorkers: '50%'` — see the individual `vitest.config.ts`/`.mts` files). This
