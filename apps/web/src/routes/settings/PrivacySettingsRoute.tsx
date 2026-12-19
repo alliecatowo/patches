@@ -5,8 +5,8 @@ import type { JSX } from 'react';
 import { api } from '../../api/client.js';
 import { humanizeEnumValue } from '../../lib/enumLabels.js';
 import { formatAbsoluteTime } from '../../lib/format.js';
-import styles from '../AuthForm.module.css';
 import { DmPrivacyStatement } from '../../components/DmNotice.js';
+import styles from '../AuthForm.module.css';
 
 /**
  * `/settings/privacy` (P14-018, spec §196–§197, §203–§204) — the node's published

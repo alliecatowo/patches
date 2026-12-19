@@ -6,8 +6,8 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { api, establishSession } from '../api/client.js';
 import { useAbortableMutation } from '../hooks/useAbortableMutation.js';
-import styles from './AuthForm.module.css';
 import { DmPrivacyStatement } from '../components/DmNotice.js';
+import styles from './AuthForm.module.css';
 
 /** Same bounds the server applies to an opaque code (`opaqueCodeSchema`), plus the URL-safe
  * alphabet `patches-admin invite create` mints, so a mangled or truncated link is caught before

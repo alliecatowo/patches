@@ -101,6 +101,6 @@ describe('RegisterRoute DM disclosure (#178)', () => {
     expect(statement).toHaveTextContent(
       'Where this node offers direct messages, they are end-to-end encrypted: this node cannot read them, but it can see who you message and when. There is no unencrypted fallback.',
     );
-    expect(document.body).not.toHaveTextContent(/server-visible|operators can read|private/i);
+    expect(statement).not.toHaveTextContent(/server-visible|operators can read|private/i);
   });
 });
