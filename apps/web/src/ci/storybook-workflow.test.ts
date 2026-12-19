@@ -120,7 +120,7 @@ describe('ci.yml required aggregate (#713 invariants)', () => {
   it('build-test still builds and tests through turbo (storybook dep build mirrors it)', () => {
     const runs = ci.map((line) => line.trim());
     expect(runs).toContain(
-      "pnpm exec turbo run build --filter='...[origin/main]' --filter='@patches/web...' --output-logs=errors-only",
+      "pnpm exec turbo run build --filter='...[origin/main]' --filter='@patches/web...' --filter='@patches/mobile...' --output-logs=errors-only",
     );
     expect(runs).toContain('pnpm exec turbo run build --output-logs=errors-only');
   });
