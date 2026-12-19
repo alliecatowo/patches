@@ -4,6 +4,11 @@ on:
   pull_request:
     # `labeled` so adding `full-ci` to an already-open PR (without a new push) triggers a
     # fresh, unscoped run — otherwise the label would only take effect on the next push.
+    # #731: every other label makes this run a no-op. It gets its own concurrency group
+    # (so it cancels nothing), skips the jobs, and renames `ci-ok` so that it can neither
+    # satisfy nor fail the required check: the result of the real run for the same head
+    # sha stays authoritative. Never skip `ci-ok` itself — a skipped required check counts
+    # as passing.
     types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
@@ -19,7 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # #731: an unrelated-label run gets a group of its own (suffixed with the run id).
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('-label-{0}', github.run_id) || '' }}
   # Only cancel in-flight runs for PRs (superseded by a newer push to the same branch).
   # A push to `main` must always run to completion — cancelling it would leave `main`'s
   # last commit without a completed status check. `workflow_dispatch` shares this same
@@ -46,11 +52,13 @@ jobs:
   # replays build-test's turbo cache via `cache-scope`, so scoping it would save little).
   plan:
     name: plan (affected-workspace scope)
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       full-ci: ${{ steps.decide.outputs.full-ci }}
       turbo-filter: ${{ steps.decide.outputs.turbo-filter }}
+      docs-only: ${{ steps.decide.outputs.docs-only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -85,6 +93,13 @@ jobs:
             # shellcheck disable=SC2102
             echo "turbo-filter=--filter='...[origin/main]'" >> "$GITHUB_OUTPUT"
             echo "Affected-workspace run: scoping to changed workspaces + dependents vs origin/main"
+            # #710: true only when every changed path is Markdown. --no-renames lists both
+            # sides of a rename; an empty or failed diff leaves this unset, so lint runs.
+            if changed=$(git diff --name-only --no-renames origin/main...HEAD) &&
+              [ -n "$changed" ] && ! grep -qvE '\.md$' <<<"$changed"; then
+              echo "docs-only=true" >> "$GITHUB_OUTPUT"
+              echo "Markdown-only change: skipping the full build + lint"
+            fi
           fi
 
   quality:
@@ -105,7 +120,16 @@ jobs:
       # Keep the full lint for broad config coverage, then run a direct uncached changed-file
       # pass. A cache hit in a scoped Turbo task must not be treated as proof that newly added
       # MCP files were linted.
+      # #710: `pnpm lint` builds every workspace first, because type-aware ESLint reads
+      # sibling packages' dist/ and `eslint .` covers the whole repo, so the build cannot be
+      # narrowed without narrowing the lint. A Markdown-only PR skips both.
       - run: pnpm lint
+        if: needs.plan.outputs.docs-only != 'true'
+      # That full build also built the VitePress site, which renders docs/*.md and can fail
+      # on them. Keep that check, uncached: turbo's inputs for site#build do not cover docs/.
+      - name: Build the docs site (Markdown-only change)
+        if: needs.plan.outputs.docs-only == 'true'
+        run: pnpm site:build
       - name: Lint changed files uncached
         run: pnpm lint:changed
       - name: Typecheck (affected workspaces + dependents, or full on main/full-ci)
@@ -113,6 +137,7 @@ jobs:
 
   proto:
     name: proto (buf + generated code freshness)
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -346,6 +371,7 @@ jobs:
   # it). Real Fly/Neon previews are opt-in via the `preview` label (preview.yml).
   docker-build:
     name: docker-build (image builds, not pushed)
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -361,6 +387,7 @@ jobs:
 
   actionlint:
     name: actionlint
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -376,13 +403,15 @@ jobs:
       - run: actionlint .github/workflows/*.yml
 
   ci-ok:
-    name: ci-ok
+    # #731: see `on.pull_request` above. Only a run that reports as `ci-ok` checks results.
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'ci-ok (unrelated label, no-op)' || 'ci-ok' }}
     if: always()
     needs: [plan, quality, proto, build-test, integration, docker-build, actionlint]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all jobs to have succeeded
+        if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
         run: |
           echo "${{ toJSON(needs) }}"
           if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ] || \

@@ -330,8 +330,17 @@ unscoped in every mode: proto/actionlint are cheap and repo-wide by nature, and
 `integration`'s Postgres/migration checks are inherently cross-cutting (its own `pnpm
 build` step already replays `build-test`'s turbo cache via `cache-scope`, so scoping it
 would save little). `eslint`/`prettier` (`quality`'s `pnpm lint`/`pnpm format:check`
-steps) also stay full-repo in every mode — neither has native git-diff-aware filtering
-wired up here, and both are cheap relative to typecheck/test.
+steps) stay full-repo — neither has native git-diff-aware filtering wired up here. One
+exception (#710): a scoped run whose changed files are all `*.md` skips `pnpm lint`,
+including the full `turbo run build` it starts with, and runs `pnpm site:build` instead
+because the docs site renders `docs/*.md`. The build cannot be narrowed while
+`eslint .` covers the whole repo, since type-aware rules read sibling packages' `dist/`.
+
+**Labels (#731).** Only `full-ci` starts a new CI suite. Adding any other label still
+creates a workflow run, but it skips every job, cancels nothing, and its aggregate job is
+named `ci-ok (unrelated label, no-op)`, so the required `ci-ok` keeps the result of the
+real run. Adding a label therefore does not retrigger a missing run; use
+`workflow_dispatch` or close and reopen the PR.
 
 `ci-ok` needs the `plan` job directly, and since `quality`/`build-test` both `needs: plan`
 already, a `plan` failure cascades to a `skipped` result on those jobs — which `ci-ok`'s
