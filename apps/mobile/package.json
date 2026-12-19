@@ -15,6 +15,7 @@
     "web": "expo start --web",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
+    "bundle:check": "expo export --platform ios --platform android --output-dir dist/bundle-check --clear",
     "lint": "eslint .",
     "test": "vitest run --passWithNoTests",
     "clean": "rm -rf .expo dist .turbo"
