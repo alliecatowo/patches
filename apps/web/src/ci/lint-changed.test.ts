@@ -18,11 +18,16 @@ describe('scripts/lint-changed.mjs (#420)', () => {
   let repo: string;
   let bin: string;
 
+  // Under a git hook, GIT_DIR and friends would point git at the real repository.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')),
+  );
+
   const run = (...args: string[]) =>
     spawnSync(process.execPath, [script, ...args], {
       cwd: repo,
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}${delimiter}${process.env['PATH'] ?? ''}` },
+      env: { ...env, PATH: `${bin}${delimiter}${env['PATH'] ?? ''}` },
     });
 
   beforeAll(() => {
@@ -30,7 +35,7 @@ describe('scripts/lint-changed.mjs (#420)', () => {
     bin = mkdtempSync(join(tmpdir(), 'lint-changed-bin-'));
     writeFileSync(join(bin, 'pnpm'), '#!/bin/sh\necho "pnpm $*"\n');
     chmodSync(join(bin, 'pnpm'), 0o755);
-    execFileSync('git', ['init', '--quiet'], { cwd: repo });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, env });
     mkdirSync(join(repo, 'apps/server'), { recursive: true });
     mkdirSync(join(repo, 'apps/worker'), { recursive: true });
     writeFileSync(join(repo, 'apps/server/new.service.ts'), 'export const a = 1;\n');
@@ -72,6 +77,8 @@ describe('scripts/lint-changed.mjs (#420)', () => {
     [[tmpdir()], 'Directory is outside the repository:'],
     [['apps/server/new.service.ts'], 'No such directory: apps/server/new.service.ts'],
     [['apps/server', 'apps/worker'], 'Expected at most one workspace directory'],
+    [[''], 'No such directory:'],
+    [['apps/server', '--', 'apps/worker'], 'Expected at most one workspace directory'],
   ])('fails on %j instead of linting less than was asked', (args, message) => {
     const result = run('--', ...args);
     expect(result.status).toBe(1);
