@@ -66,4 +66,16 @@ describe('scripts/lint-changed.mjs (#420)', () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('No such directory: apps/serevr');
   });
+
+  it.each([
+    [['..'], 'Directory is outside the repository: ..'],
+    [[tmpdir()], 'Directory is outside the repository:'],
+    [['apps/server/new.service.ts'], 'No such directory: apps/server/new.service.ts'],
+    [['apps/server', 'apps/worker'], 'Expected at most one workspace directory'],
+  ])('fails on %j instead of linting less than was asked', (args, message) => {
+    const result = run('--', ...args);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(result.stdout).toBe('');
+  });
 });

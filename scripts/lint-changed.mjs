@@ -1,20 +1,34 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 
 const root = process.cwd();
 // pnpm forwards a literal `--` to the script (`pnpm lint:changed -- apps/server`). Read as
-// the workspace, it matched no file and the gate passed without linting anything (#420).
-const workspaceArg = process.argv.slice(2).find((arg) => arg !== '--') ?? '';
-if (workspaceArg && !existsSync(path.resolve(root, workspaceArg))) {
-  console.error(`No such directory: ${workspaceArg}`);
+// the workspace, it matched no file and the gate passed without linting anything (#420). Any
+// argument that would narrow the selection to nothing, or be ignored, fails for that reason.
+const args = process.argv.slice(2).filter((arg) => arg !== '--');
+if (args.length > 1) fail(`Expected at most one workspace directory, got: ${args.join(' ')}`);
+const workspace = args[0] ? workspaceDirectory(args[0]) : '';
+const lintable = /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/i;
+
+function fail(message) {
+  console.error(message);
   process.exit(1);
 }
-const workspace = workspaceArg
-  ? path.relative(root, path.resolve(root, workspaceArg)).replaceAll(path.sep, '/')
-  : '';
-const lintable = /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/i;
+
+/** The repo-relative form of a directory inside the repository; '' for the root itself. */
+function workspaceDirectory(arg) {
+  const absolute = path.resolve(root, arg);
+  if (!statSync(absolute, { throwIfNoEntry: false })?.isDirectory()) {
+    fail(`No such directory: ${arg}`);
+  }
+  const relative = path.relative(root, realpathSync(absolute)).replaceAll(path.sep, '/');
+  if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) {
+    fail(`Directory is outside the repository: ${arg}`);
+  }
+  return relative;
+}
 
 function gitFiles(args, optional = false) {
   try {
