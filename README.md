@@ -211,11 +211,12 @@ mise run ping       # non-interactive connectivity check (JSON, exit 0/1)
 Against the live node instead of your local stack: `mise run tui:prod` /
 `mise run ping:prod` — see [`docs/operations/try-it.md`](docs/operations/try-it.md).
 
-The same without mise tasks:
+The same without mise. Install Node 24, pnpm 11.22 and [buf](https://buf.build/docs/cli/installation/)
+yourself (`mise.toml` pins the exact versions), then run from the repository root:
 
 ```bash
 pnpm install && cp .env.example .env && pnpm keys:generate >> .env
-mise run compose -- up -d           # docker compose, or podman compose fallback
+docker compose -f infra/compose/docker-compose.yml up -d   # or: podman compose -f ... up -d
 pnpm db:migrate && pnpm build
 pnpm --filter @patches/server start
 pnpm --filter @patches/tui start --server 127.0.0.1:50051 --insecure
