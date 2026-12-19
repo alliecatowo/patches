@@ -20,8 +20,14 @@ export const WEB_UNREAD_BADGE_POLL_MS = 30_000;
 export const WEB_DM_POLL_MS = 60_000;
 
 /**
+ * Base cadence of the open thread's mailbox drain while it is healthy; consecutive failures
+ * back off from here (`nextPollDelayMs`). Mirrors the TUI's `TUI_THREAD_MAIL_POLL_MS`.
+ */
+export const WEB_THREAD_MAIL_POLL_MS = 8_000;
+
+/**
  * Ceiling for the DM-poll backoff on consecutive transient errors (P19-027, issue #384).
- * When the thread drain keeps failing we stop hammering the endpoint at the fixed 8s cadence
+ * When the thread drain keeps failing we stop hammering the endpoint at the fixed base cadence
  * and double the gap up to this cap, then hold there until a poll succeeds and resets back to
  * the base interval. 60s is the ADR 0032 list/badge freshness tier: recovering within that, a
  * failed drain cannot leave the inbox stale for longer than the healthiest surface's promise.

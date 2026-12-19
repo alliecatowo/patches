@@ -4,6 +4,7 @@ import {
   nextPollDelayMs,
   POLL_BACKOFF_MAX_MS,
   WEB_DM_POLL_MS,
+  WEB_THREAD_MAIL_POLL_MS,
   WEB_UNREAD_BADGE_POLL_MS,
 } from './poll-intervals.js';
 
@@ -20,6 +21,10 @@ describe('web poll intervals match ADR 0032', () => {
 
   it('DM list / thread metadata: within 60s while the tab is focused', () => {
     expect(WEB_DM_POLL_MS).toBe(60_000);
+  });
+
+  it('open thread mailbox drain: every 8s, inside that 60s promise (issue #397)', () => {
+    expect(WEB_THREAD_MAIL_POLL_MS).toBe(8_000);
   });
 });
 
