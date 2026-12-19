@@ -38,7 +38,7 @@ describe('ImageUploadField', () => {
       expect(input.accept.split(',')).toEqual(['image/jpeg', 'image/png', 'image/webp']);
 
       const picker = vi.spyOn(input, 'click');
-      const target = screen.getByRole('button', { name: `Upload or drag ${shape}` });
+      const target = screen.getByRole('button', { name: `Upload or drag ${label}` });
       fireEvent.click(target);
       fireEvent.keyDown(target, { key: 'Enter' });
       fireEvent.keyDown(target, { key: ' ' });

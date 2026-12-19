@@ -141,8 +141,7 @@ export function ImageUploadField({
         ref={inputRef}
         id={fieldId}
         // The dropzone is the single accessible control (same name via aria-labelledby);
-        // keep the hidden input out of the tab order and accessibility tree.
-        tabIndex={-1}
+        // keep the hidden input out of the accessibility tree (and the tab order, below).
         aria-hidden="true"
         className={styles['hiddenInput']}
         type="file"
