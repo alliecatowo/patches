@@ -117,6 +117,12 @@ describe('ci.yml required aggregate (#713 invariants)', () => {
     expect(ci.join('\n')).not.toMatch(/storybook/i);
   });
 
+  it('quality runs these tests directly, so a workflow-only PR cannot skip them', () => {
+    expect(ci.map((line) => line.trim())).toContain(
+      'run: pnpm --filter @patches/web exec vitest run src/ci',
+    );
+  });
+
   it('build-test still builds and tests through turbo (storybook dep build mirrors it)', () => {
     const runs = ci.map((line) => line.trim());
     expect(runs).toContain(

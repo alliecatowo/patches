@@ -132,6 +132,11 @@ jobs:
         run: pnpm site:build
       - name: Lint changed files uncached
         run: pnpm lint:changed
+      # apps/web/src/ci reads workflow files, which are outside every workspace: a scoped
+      # `turbo run test` skips web for a workflow-only PR, and turbo does not hash `.github/`,
+      # so it could also replay a stale pass. Run those tests directly, on every PR and push.
+      - name: Test the workflow files (uncached)
+        run: pnpm --filter @patches/web exec vitest run src/ci
       - name: Typecheck (affected workspaces + dependents, or full on main/full-ci)
         run: pnpm exec turbo run typecheck ${{ needs.plan.outputs.turbo-filter }} --output-logs=errors-only
 
