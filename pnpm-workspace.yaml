@@ -16,18 +16,18 @@ catalog:
   # test
   vitest: ^5.1.2
   '@vitest/coverage-v8': ^5.1.2
-  '@swc/core': ^1.16.30
+  '@swc/core': ^1.16.31
   '@swc/cli': ^0.8.2
   unplugin-swc: ^2.0.0
   # nest
-  '@nestjs/common': ^12.6.3
-  '@nestjs/core': ^12.6.3
-  '@nestjs/microservices': ^12.6.3
+  '@nestjs/common': ^12.7.0
+  '@nestjs/core': ^12.7.0
+  '@nestjs/microservices': ^12.7.0
   '@nestjs/config': ^12.1.1
   '@nestjs/typeorm': ^12.0.3
   '@nestjs/throttler': ^6.5.0
-  '@nestjs/testing': ^12.6.3
-  '@nestjs/platform-express': ^12.6.3
+  '@nestjs/testing': ^12.7.0
+  '@nestjs/platform-express': ^12.7.0
   reflect-metadata: ^0.2.2
   rxjs: ^7.8.2
   # grpc / proto
@@ -46,7 +46,7 @@ catalog:
   '@types/react': ^19.3.4
   # media
   sharp: ^0.35.6
-  turbo: ^2.11.14
+  turbo: ^2.11.16
   eslint: ^10.17.0
   '@eslint/js': ^10.0.1
   typescript-eslint: ^8.76.0
@@ -93,9 +93,9 @@ catalog:
   slice-ansi: ^10.0.1
   tar-stream: ^3.3.0
   '@types/tar-stream': ^3.1.5
-  tldts: ^7.6.8
+  tldts: ^7.6.9
   fast-check: ^4.11.0
-  '@simplewebauthn/server': ^14.2.0
+  '@simplewebauthn/server': ^14.2.1
   '@simplewebauthn/browser': ^14.2.0
   expo-image-picker: ~58.0.10
   expo-file-system: ~58.0.18
@@ -127,10 +127,10 @@ catalog:
   '@tanstack/react-query-devtools': ^5.108.7
   web-vitals: ^6.2.3
   fake-indexeddb: ^6.2.9
-  storybook: 11.0.5
-  '@storybook/react-vite': 11.0.5
-  '@storybook/addon-vitest': 11.0.5
-  '@storybook/addon-a11y': 11.0.5
+  storybook: 11.0.6
+  '@storybook/react-vite': 11.0.6
+  '@storybook/addon-vitest': 11.0.6
+  '@storybook/addon-a11y': 11.0.6
   '@vitest/browser': 5.1.2
   '@vitest/browser-playwright': 5.1.2
   babel-preset-expo: ~58.0.30
