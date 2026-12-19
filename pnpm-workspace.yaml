@@ -176,3 +176,6 @@ overrides:
   'node-forge@<1.4.4': ^1.4.4 # expo tooling (17 advisories)
   'terser@>=5.0.0 <5.51.3': ^5.51.3 # GHSA-6jpm
   'ws@>=7.0.0 <7.5.14': ^7.5.14 # GHSA-37g9
+  # Older major lines the floors above do not cover.
+  'semver@>=6.0.0 <6.3.2': ^6.3.2 # babel / eslint tooling
+  'zod@<4.6.6': ^4.6.6 # eslint-plugin-react-hooks
