@@ -8,7 +8,27 @@
 name: Storybook
 
 on:
+  # #713: only PRs that can change the Storybook build: apps/web, the workspace packages it
+  # depends on (transitively) and the root/toolchain files. Safe to filter because no
+  # ruleset requires this check; do not make it required while the filter is here.
+  # apps/web/src/ci/storybook-workflow.test.ts checks the package list.
   pull_request:
+    paths:
+      - 'apps/web/**'
+      - 'packages/client/**'
+      - 'packages/crypto/**'
+      - 'packages/domain/**'
+      - 'packages/markup/**'
+      - 'packages/proto/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.npmrc'
+      - 'mise.toml'
+      - 'turbo.json'
+      - 'tsconfig.base.json'
+      - '.github/actions/setup/**'
+      - '.github/workflows/storybook.yml'
   # Same rationale as ci.yml: lets a stalled PR event be recovered by hand against the
   # PR's head branch without waiting for delivery.
   workflow_dispatch:
