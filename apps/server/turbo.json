@@ -1,0 +1,10 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      // `test/architecture-persistence.test.ts` also scans the worker's sources.
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/worker/src/**/*.ts"]
+    }
+  }
+}
