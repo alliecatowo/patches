@@ -157,11 +157,22 @@ minimumReleaseAgeExclude:
 # Transitive-only security floors (no direct dependency path to bump). Remove when upstream catches up.
 overrides:
   'brace-expansion@<1.1.21': ^1.1.21 # minimatch@3 (eslint tooling)
-  'fast-uri@<3.1.7': ^3.1.7 # ajv@8
-  'cross-spawn@>=7.0.0 <7.1.0': ^7.1.0
+  'fast-uri@<3.1.9': ^3.1.9 # ajv@8 (GHSA-333x, -xhq7, -w74x, -wjr9)
+  'cross-spawn@>=7.0.0 <7.1.1': ^7.1.1 # GHSA-ghv9, -w3gc, -m6qr
   'shell-quote@>=1.0.0 <1.11.0': ^1.11.0
   'vitepress@1>vite': ^6.4.6 # vitepress@1 (docs site build only)
-  'qs@<6.16.0': ^6.16.0 # express/body-parser (Dependabot alerts 7, 8)
+  'qs@<6.16.1': ^6.16.1 # express/body-parser (Dependabot alerts 7, 8; GHSA-6pq8)
   'esbuild@0.28.1': 0.28.2 # Dependabot alert 4
   'esbuild@0.27.7': 0.28.2 # tsup@8 (Dependabot alert 4; dev server file-read, fixed in 0.28.1)
   'uuid@<11.1.1': ^11.1.1 # xcode@3 via expo (CJS-compatible; Dependabot alert 3)
+  # Transitive security floors. Dependabot cannot raise these itself: each parent pins a
+  # range whose newest match is still vulnerable, so its security jobs end in
+  # security_update_not_possible (Dependabot Updates failures, 2026-12-18).
+  'body-parser@>=2.0.0 <2.4.0': ^2.4.0 # express@5 (GHSA-27r3)
+  'serialize-javascript@<7.1.3': ^7.1.3 # GHSA-m5mm
+  'semver@>=7.0.0 <7.8.6': ^7.8.6 # GHSA-rfgr
+  'minimatch@>=7.0.0 <11.0.10': ^11.0.10 # GHSA-3924, -g3hv, -c859
+  'glob@>=10.0.0 <14.0.6': ^14.0.6 # GHSA-c6wh, -qxr8, -3g3m
+  'node-forge@<1.4.4': ^1.4.4 # expo tooling (17 advisories)
+  'terser@>=5.0.0 <5.51.3': ^5.51.3 # GHSA-6jpm
+  'ws@>=7.0.0 <7.5.14': ^7.5.14 # GHSA-37g9
