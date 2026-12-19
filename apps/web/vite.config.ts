@@ -11,7 +11,13 @@ function buildVersion(): string {
   const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as {
     version: string;
   };
-  let sha = process.env['CF_PAGES_COMMIT_SHA'] ?? process.env['GITHUB_SHA'] ?? '';
+  // Workflows pass PATCHES_WEB_BUILD_SHA: GitHub ignores overrides of its reserved GITHUB_*
+  // variables, so under `workflow_run` GITHUB_SHA is the head of main, not the commit built.
+  let sha =
+    process.env['PATCHES_WEB_BUILD_SHA'] ??
+    process.env['CF_PAGES_COMMIT_SHA'] ??
+    process.env['GITHUB_SHA'] ??
+    '';
   if (sha === '') {
     try {
       sha = execSync('git rev-parse HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString();

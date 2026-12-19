@@ -360,7 +360,7 @@ jobs:
         run: pnpm --filter @patches/web... build
         env:
           VITE_PATCHES_API_BASE: https://patches-pr-${{ github.event.pull_request.number || inputs.pr_number }}.fly.dev:8443
-          GITHUB_SHA: ${{ env.PR_HEAD_SHA || github.event.pull_request.head.sha }}
+          PATCHES_WEB_BUILD_SHA: ${{ env.PR_HEAD_SHA || github.event.pull_request.head.sha }}
 
       - name: Deploy web preview to Cloudflare Pages
         # Also before the pnpm-deploy staging: staging prunes root devDeps too, and
