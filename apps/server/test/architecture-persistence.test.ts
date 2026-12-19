@@ -19,7 +19,8 @@ import { describe, expect, it } from 'vitest';
  *
  * Limits: rule 3 sees writes through an `EntityManager`, `Repository` (or subclass) or query
  * builder, not writes made in raw SQL. It covers `apps/server` only: the worker is a separate
- * process with no modules, so no ownership applies to it (#350 scopes the same way).
+ * process with no modules, so no ownership applies to it (#350 scopes the same way). Calls on
+ * `any`-typed values, or on a raw driver or pool, are invisible to every rule.
  */
 const repoRoot = join(__dirname, '../../..');
 
@@ -35,6 +36,9 @@ const files = ['apps/server/src', 'apps/worker/src'].flatMap((dir) =>
 const config = ts.readConfigFile(join(repoRoot, 'apps/server/tsconfig.json'), (path) =>
   ts.sys.readFile(path),
 );
+if (config.error) {
+  throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
+}
 const { options } = ts.parseJsonConfigFileContent(
   config.config,
   ts.sys,
@@ -168,6 +172,8 @@ const explained = (lines: string[], end: number): boolean => {
   return false;
 };
 
+const unresolvedImports: string[] = [];
+let workerTransactions = 0;
 const rule1Nested: string[] = [];
 const rule1Adapters: string[] = [];
 const rule5: { file: string; where: string }[] = [];
@@ -184,6 +190,16 @@ for (const source of program.getSourceFiles()) {
   const lineOf = (node: ts.Node): number =>
     source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
 
+  for (const statement of source.statements) {
+    if (
+      ts.isImportDeclaration(statement) &&
+      !checker.getSymbolAtLocation(statement.moduleSpecifier) &&
+      statement.importClause
+    ) {
+      unresolvedImports.push(`${file}: ${statement.moduleSpecifier.getText()}`);
+    }
+  }
+
   const visit = (node: ts.Node, inManagerFunction: boolean): void => {
     if (ts.isFunctionLike(node)) {
       inManagerFunction ||= takesManager(node);
@@ -198,7 +214,8 @@ for (const source of program.getSourceFiles()) {
       const kind = typeorm?.kind;
       const where = `${file}:${lineOf(name)}`;
 
-      if (name.text === 'transaction' && opensConnection(receiver)) {
+      if (['transaction', 'createQueryRunner'].includes(name.text) && opensConnection(receiver)) {
+        if (file.startsWith('apps/worker/')) workerTransactions += 1;
         if (inManagerFunction) rule1Nested.push(where);
         if (/\.(controller|guard|interceptor)\.ts$/.test(file)) rule1Adapters.push(where);
       }
@@ -382,6 +399,12 @@ describe('ADR 0039 persistence rules', () => {
   it('sees the sources it is meant to check', () => {
     expect(writes.length).toBeGreaterThan(100);
     expect(unresolved, 'writes whose target entity the scan cannot determine').toEqual([]);
+  });
+
+  // The worker is checked under the server's tsconfig; `any` types would pass every rule.
+  it('resolves the types of server and worker sources', () => {
+    expect(unresolvedImports).toEqual([]);
+    expect(workerTransactions).toBeGreaterThan(0);
   });
 
   it('rule 1: no nested transaction in a function that takes an EntityManager', () => {
