@@ -233,13 +233,28 @@ function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && 'code' in error;
 }
 
+/** In-process temp files currently owned by an in-flight `writeKeyRecordFile` call. */
+const activeKeyTempPaths = new Set<string>();
+
+function parseKeyTempPid(prefix: string, name: string): number | undefined {
+  if (!name.startsWith(prefix) || !name.endsWith('.tmp')) return undefined;
+  const body = name.slice(prefix.length, -'.tmp'.length);
+  const dot = body.indexOf('.');
+  if (dot <= 0) return undefined;
+  const token = body.slice(0, dot);
+  if (!/^\d+$/.test(token)) return undefined;
+  const pid = Number.parseInt(token, 10);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
 /**
  * Removes orphaned `${path}.{pid}.{uuid}.tmp` temporaries left by a process that died
  * between `openWriteExclusive` and `rename` — shared by every tier that commits a key
  * record through the same durable-write pattern. Each temporary may hold key material
  * (plaintext for the guarded tier, an AEAD-wrapped record for the passphrase tier), so
- * an interrupted rotation must not leave copies lying around indefinitely. Best-effort:
- * a key that cannot be swept must still not block opening the vault.
+ * an interrupted rotation must not leave copies lying around indefinitely. Active
+ * in-process temporaries and temporaries owned by another live process are never touched.
+ * Best-effort: a key that cannot be swept must still not block opening the vault.
  */
 async function sweepKeyTemporaries(operations: VaultFileOperations, path: string): Promise<void> {
   const directory = dirname(path);
@@ -252,16 +267,23 @@ async function sweepKeyTemporaries(operations: VaultFileOperations, path: string
   const prefix = `${basename(path)}.`;
   for (const name of names) {
     if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+    const candidate = join(directory, name);
+    if (activeKeyTempPaths.has(candidate)) continue;
+    const ownerPid = parseKeyTempPid(prefix, name);
+    if (ownerPid !== undefined && ownerPid !== process.pid && operations.isProcessAlive(ownerPid)) {
+      continue;
+    }
     try {
-      await operations.rm(join(directory, name), { force: true });
+      await operations.rm(candidate, { force: true });
     } catch {
       // Swept on the next open instead of failing an otherwise healthy vault.
     }
   }
 }
 
-/** Atomically (write-temp, fsync, rename, fsync-directory) commits `bytes` to `path`,
- * sweeping crash-orphaned temporaries first — shared by every key-record tier. */
+/** Atomically (write-temp, fsync, rename, fsync-directory) commits `bytes` to `path` —
+ * shared by every key-record tier. Routine writes never sweep sibling temporaries, and
+ * failures clean up only this call's own temporary file. */
 async function writeKeyRecordFile(
   operations: VaultFileOperations,
   path: string,
@@ -269,19 +291,35 @@ async function writeKeyRecordFile(
 ): Promise<void> {
   const directory = dirname(path);
   await operations.mkdir(directory, { recursive: true, mode: 0o700 });
-  await sweepKeyTemporaries(operations, path);
-  const temporary = `${path}.${String(process.pid)}.${globalThis.crypto.randomUUID()}.tmp`;
+  const temporary = join(
+    directory,
+    `${basename(path)}.${String(process.pid)}.${globalThis.crypto.randomUUID()}.tmp`,
+  );
+  activeKeyTempPaths.add(temporary);
+  let created = false;
   try {
     const handle = await operations.openWriteExclusive(temporary, 0o600);
-    await handle.writeFile(bytes);
-    await handle.sync();
-    await handle.close();
+    created = true;
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await operations.chmod(temporary, 0o600);
     await operations.rename(temporary, path);
     await operations.syncDirectory(directory);
   } catch (error) {
-    await operations.rm(temporary, { force: true });
+    if (created) {
+      try {
+        await operations.rm(temporary, { force: true });
+      } catch {
+        // Best-effort cleanup of our own temporary; preserve the original write error.
+      }
+    }
     throw error;
+  } finally {
+    activeKeyTempPaths.delete(temporary);
   }
 }
 
@@ -295,6 +333,7 @@ export class GuardedFileVaultKeyProvider implements VaultKeyProvider {
   private readonly path: string;
   private readonly operations: VaultFileOperations;
   private readonly warn: (message: string) => void;
+  private operationTail: Promise<unknown> = Promise.resolve();
 
   constructor(options: GuardedFileVaultKeyProviderOptions) {
     if (!options.allowInsecure) {
@@ -310,6 +349,12 @@ export class GuardedFileVaultKeyProvider implements VaultKeyProvider {
       `patches: no OS keyring is available — storing the E2EE vault key in plaintext at ${this.path} ` +
         '(mode 0600). This is less secure than the system keyring.',
     );
+  }
+
+  private exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.operationTail.then(operation, operation);
+    this.operationTail = result.catch(() => undefined);
+    return result;
   }
 
   private async writeRecord(state: VaultKeyState): Promise<void> {
@@ -331,34 +376,47 @@ export class GuardedFileVaultKeyProvider implements VaultKeyProvider {
     return decodeKeyRecord(new TextDecoder().decode(raw).trim());
   }
 
-  async loadOrCreate(): Promise<VaultKeyState> {
-    const existing = await this.readRecord();
-    if (existing !== undefined) {
-      // The common path never writes, so this is the only place an orphan from a
-      // previously crashed rotation gets cleaned up.
+  loadOrCreate(): Promise<VaultKeyState> {
+    return this.exclusive(async () => {
+      const existing = await this.readRecord();
+      // Sweep crash-orphaned temporaries once on initial load, never on routine writes.
       await sweepKeyTemporaries(this.operations, this.path);
-      return existing;
-    }
-    const state = { wrappingKey: randomBytes(32), generation: 0 };
-    await this.writeRecord(state);
-    return state;
+      if (existing !== undefined) {
+        return existing;
+      }
+      const state = { wrappingKey: randomBytes(32), generation: 0 };
+      try {
+        await this.writeRecord(state);
+      } catch (error) {
+        zeroizeKey(state.wrappingKey);
+        throw error;
+      }
+      return state;
+    });
   }
 
-  async advanceGeneration(generation: number): Promise<void> {
-    const state = await this.readRecord();
-    if (state === undefined) return;
-    if (generation <= state.generation) {
-      zeroizeKey(state.wrappingKey);
-      return;
-    }
-    await this.writeRecord({ wrappingKey: state.wrappingKey, generation });
-    zeroizeKey(state.wrappingKey);
+  advanceGeneration(generation: number): Promise<void> {
+    return this.exclusive(async () => {
+      const state = await this.readRecord();
+      if (state === undefined) return;
+      if (generation <= state.generation) {
+        zeroizeKey(state.wrappingKey);
+        return;
+      }
+      try {
+        await this.writeRecord({ wrappingKey: state.wrappingKey, generation });
+      } finally {
+        zeroizeKey(state.wrappingKey);
+      }
+    });
   }
 
-  async delete(): Promise<void> {
-    await this.operations.rm(this.path, { force: true });
-    // A wipe that left a temp behind would leave the wrapping key recoverable.
-    await sweepKeyTemporaries(this.operations, this.path);
+  delete(): Promise<void> {
+    return this.exclusive(async () => {
+      await this.operations.rm(this.path, { force: true });
+      // A wipe that left a temp behind would leave the wrapping key recoverable.
+      await sweepKeyTemporaries(this.operations, this.path);
+    });
   }
 }
 
@@ -467,6 +525,7 @@ export class PassphraseVaultKeyProvider implements VaultKeyProvider {
   /** Cached from the last successful `loadOrCreate`/`advanceGeneration`, so
    * `changePassphrase` can re-wrap without re-deriving from the old passphrase. */
   private cached: VaultKeyState | undefined;
+  private operationTail: Promise<unknown> = Promise.resolve();
 
   constructor(options: PassphraseVaultKeyProviderOptions) {
     if (!options.allowInsecure) {
@@ -484,6 +543,12 @@ export class PassphraseVaultKeyProvider implements VaultKeyProvider {
         `wrapped record stored at ${this.path}. Losing the passphrase loses this device's ` +
         'encrypted history; it is never recoverable from the file alone.',
     );
+  }
+
+  private exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.operationTail.then(operation, operation);
+    this.operationTail = result.catch(() => undefined);
+    return result;
   }
 
   private async readRecord(): Promise<StoredPassphraseRecord | undefined> {
@@ -540,37 +605,60 @@ export class PassphraseVaultKeyProvider implements VaultKeyProvider {
     }
   }
 
-  async loadOrCreate(): Promise<VaultKeyState> {
-    const existing = await this.readRecord();
-    if (existing !== undefined) {
+  loadOrCreate(): Promise<VaultKeyState> {
+    return this.exclusive(async () => {
+      const existing = await this.readRecord();
       await sweepKeyTemporaries(this.operations, this.path);
+      if (existing !== undefined) {
+        const passphrase = await this.getPassphrase();
+        const state = await this.unwrap(existing, passphrase);
+        if (this.cached !== undefined && this.cached.wrappingKey !== state.wrappingKey) {
+          zeroizeKey(this.cached.wrappingKey);
+        }
+        this.cached = state;
+        return { wrappingKey: state.wrappingKey.slice(), generation: state.generation };
+      }
       const passphrase = await this.getPassphrase();
-      const state = await this.unwrap(existing, passphrase);
+      const state = { wrappingKey: randomBytes(32), generation: 0 };
+      try {
+        await this.writeState(state, passphrase);
+      } catch (error) {
+        zeroizeKey(state.wrappingKey);
+        throw error;
+      }
+      if (this.cached !== undefined && this.cached.wrappingKey !== state.wrappingKey) {
+        zeroizeKey(this.cached.wrappingKey);
+      }
       this.cached = state;
       return { wrappingKey: state.wrappingKey.slice(), generation: state.generation };
-    }
-    const passphrase = await this.getPassphrase();
-    const state = { wrappingKey: randomBytes(32), generation: 0 };
-    await this.writeState(state, passphrase);
-    this.cached = state;
-    return { wrappingKey: state.wrappingKey.slice(), generation: state.generation };
+    });
   }
 
-  async advanceGeneration(generation: number): Promise<void> {
-    const existing = await this.readRecord();
-    if (existing === undefined) return;
-    const passphrase = await this.getPassphrase();
-    const state = await this.unwrap(existing, passphrase);
-    if (generation <= state.generation) {
-      zeroizeKey(state.wrappingKey);
-      return;
-    }
-    const next = { wrappingKey: state.wrappingKey, generation };
-    await this.writeState(next, passphrase);
-    // `next` reuses `state.wrappingKey` and becomes the new cache — it must survive for
-    // a later `changePassphrase`/`delete`, unlike the guarded-file tier's fire-and-forget
-    // write, so it is deliberately not zeroized here.
-    this.cached = next;
+  advanceGeneration(generation: number): Promise<void> {
+    return this.exclusive(async () => {
+      const existing = await this.readRecord();
+      if (existing === undefined) return;
+      const passphrase = await this.getPassphrase();
+      const state = await this.unwrap(existing, passphrase);
+      if (generation <= state.generation) {
+        zeroizeKey(state.wrappingKey);
+        return;
+      }
+      const next = { wrappingKey: state.wrappingKey, generation };
+      try {
+        await this.writeState(next, passphrase);
+      } catch (error) {
+        zeroizeKey(state.wrappingKey);
+        throw error;
+      }
+      // `next` reuses `state.wrappingKey` and becomes the new cache — it must survive for
+      // a later `changePassphrase`/`delete`, unlike the guarded-file tier's fire-and-forget
+      // write, so it is deliberately not zeroized here.
+      if (this.cached !== undefined && this.cached.wrappingKey !== next.wrappingKey) {
+        zeroizeKey(this.cached.wrappingKey);
+      }
+      this.cached = next;
+    });
   }
 
   /**
@@ -580,18 +668,22 @@ export class PassphraseVaultKeyProvider implements VaultKeyProvider {
    * this provider never retains it. The vault's contents are untouched: only the small
    * wrapped-key record is rewritten.
    */
-  async changePassphrase(newPassphrase: string): Promise<void> {
-    if (this.cached === undefined) {
-      throw new Error('changePassphrase requires an already-loaded vault key.');
-    }
-    await this.writeState(this.cached, newPassphrase);
+  changePassphrase(newPassphrase: string): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.cached === undefined) {
+        throw new Error('changePassphrase requires an already-loaded vault key.');
+      }
+      await this.writeState(this.cached, newPassphrase);
+    });
   }
 
-  async delete(): Promise<void> {
-    zeroizeKey(this.cached?.wrappingKey ?? new Uint8Array(0));
-    this.cached = undefined;
-    await this.operations.rm(this.path, { force: true });
-    await sweepKeyTemporaries(this.operations, this.path);
+  delete(): Promise<void> {
+    return this.exclusive(async () => {
+      zeroizeKey(this.cached?.wrappingKey ?? new Uint8Array(0));
+      this.cached = undefined;
+      await this.operations.rm(this.path, { force: true });
+      await sweepKeyTemporaries(this.operations, this.path);
+    });
   }
 }
 

@@ -35,7 +35,13 @@
  * The index is one opaque vault record. It holds ids and flags only, never key material. Writers
  * are serialized by the runtime's operation lock.
  */
-import { ByteReader, ByteWriter, compareUtf8Bytes, sha256Hash } from '@patches/crypto';
+import {
+  ByteReader,
+  ByteWriter,
+  compareUtf8Bytes,
+  sha256Hash,
+  type DoubleRatchetState,
+} from '@patches/crypto';
 
 import type { RatchetSessionVault } from './ratchet-vault.js';
 
@@ -343,6 +349,23 @@ export class SessionBook {
     await saveSessionIndex(this.vault, next);
     this.index = next;
     for (const key of evictedKeys) await this.vault.deleteSession(key);
+  }
+
+  /** Commits the authenticated receive, its associated durable records, and any
+   * session-index update in the same vault generation. */
+  async commitReceive(
+    key: string,
+    state: DoubleRatchetState,
+    records: Map<string, Uint8Array>,
+    peerUpdate?: PeerSessions,
+  ): Promise<void> {
+    const next = peerUpdate === undefined ? this.index : new Map(this.index);
+    if (peerUpdate !== undefined) {
+      next.set(peerUpdate.baseId, peerUpdate);
+      records.set(SESSION_INDEX_KEY, encodeSessionIndex(next));
+    }
+    await this.vault.applyUpdate(key, state, records);
+    this.index = next;
   }
 
   /** Adopts a session that predates the index (stored at the bare base id) as a confirmed

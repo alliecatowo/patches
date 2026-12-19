@@ -19,10 +19,11 @@ import type {
   MarkConversationReadRequest,
   MarkConversationReadResponse,
 } from '../api/wire/types.js';
-import { Box, Text, useInput, useStdin } from 'ink';
+import { Box, Text, useInput, useStdin, type Key } from 'ink';
 import type { ReactElement } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
+import { isCtrlKey, useHasKeyLayerStack, useKeyLayer } from '../app/input.js';
 import { useContentSize } from '../app/layout.js';
 import { movementTarget } from '../app/list-movement.js';
 import {
@@ -108,6 +109,8 @@ export interface MessagesScreenApi {
 export interface E2eeDrain {
   readonly rows: readonly E2eeReceivedRow[];
   readonly controls?: readonly E2eeControlEvent[];
+  /** Fixed, content-free transient receive/storage failure copy for the open thread. */
+  readonly error?: string | undefined;
 }
 
 export interface MessagesScreenProps {
@@ -183,7 +186,7 @@ export interface MessagesScreenProps {
   /** #383: marks a conversation read through on THIS device (vault) — companion to the
    * server-side `markConversationRead`, so a locally-read thread stays read across a
    * reload even if the node's count lags. Absent without a vault-backed sender. */
-  clearConversationUnread?: ((conversationId: string) => void) | undefined;
+  clearConversationUnread?: ((conversationId: string) => void | Promise<void>) | undefined;
   /**
    * P19-017: how often the conversation list refreshes while it is open and this
    * screen is the active one (ADR 0032 §1). Tests pass a small value; the default is
@@ -206,6 +209,17 @@ export interface MessagesScreenProps {
    * for this, so this reuses the one key the ribbon already promises does this everywhere.
    */
   refreshToken?: number | undefined;
+  /**
+   * Notifies the shell whenever this screen enters or leaves an open conversation thread
+   * (or unmounts), so background mailbox polling skips the thread being read live.
+   */
+  onActiveConversationChange?: ((conversationId: string | undefined) => void) | undefined;
+  /**
+   * Bumped whenever a background mailbox drain commits durable unread in the vault, so
+   * this screen reloads per-conversation local unread counts immediately without waiting
+   * for the next conversation-list poll.
+   */
+  localUnreadRefreshToken?: number | undefined;
 }
 
 interface Page<T> {
@@ -504,6 +518,8 @@ export function MessagesScreen({
   conversationListPollMs = TUI_CONVERSATION_LIST_POLL_MS,
   onReadStateChanged,
   refreshToken,
+  onActiveConversationChange,
+  localUnreadRefreshToken,
 }: MessagesScreenProps): ReactElement {
   const { rows } = useContentSize();
   const { isRawModeSupported } = useStdin();
@@ -529,6 +545,9 @@ export function MessagesScreen({
   >({ status: 'hidden' });
   // B-101 mailbox rows for the open end-to-end thread (deduped by envelope id).
   const [e2eeRows, setE2eeRows] = useState<readonly E2eeReceivedRow[]>([]);
+  // Actionable transient mailbox/storage error for the open thread — cleared on the next
+  // clean drain or when switching/exiting conversations, never hiding existing rows.
+  const [e2eeDrainError, setE2eeDrainError] = useState<string | undefined>(undefined);
   // B-093 typing indicators for the open end-to-end thread: sender device id -> the live
   // typing edge's sender actor id and expiry (epoch ms). A TYPING_STOP clears it; a
   // TYPING_START with no stop expires on its own TTL so "typing…" never pins to the screen
@@ -541,15 +560,43 @@ export function MessagesScreen({
   // value only matters once a drain has run; before that `typingEdges` is empty anyway.
   const [drainTickMs, setDrainTickMs] = useState<number>(0);
   // P19-018: conversation ids marked read locally this session, so the list badge
-  // clears without waiting for the next `ListConversations` poll tick to land. Never
-  // removed once set, same as `NotificationsScreen`'s `readOverride` — a conversation
-  // only gets less unread by the caller opening it, and a fresh poll re-fetches for real.
+  // clears without waiting for the next `ListConversations` poll tick to land. Pruned
+  // automatically if durable vault unread later rises above zero for that conversation.
   const [readOverrideIds, setReadOverrideIds] = useState<ReadonlySet<string>>(new Set());
   // P19-017: bumped on a `conversationListPollMs` interval while the list is open and
   // this screen is active, so `useKeysetList` re-fetches page 1 without resetting its
   // `identity` (see that hook's `refreshToken` param — no loading flash, no second
   // independent fetch path).
   const [conversationListRefreshTick, setConversationListRefreshTick] = useState(0);
+
+  const onReadStateChangedRef = useRef(onReadStateChanged);
+  const clearConversationUnreadRef = useRef(clearConversationUnread);
+  const onActiveConversationChangeRef = useRef(onActiveConversationChange);
+  const reportedActiveConversationRef = useRef<string | undefined>(undefined);
+  // Refs may not be written during render (react-hooks/refs); sync before effects run.
+  useLayoutEffect(() => {
+    onReadStateChangedRef.current = onReadStateChanged;
+    clearConversationUnreadRef.current = clearConversationUnread;
+    onActiveConversationChangeRef.current = onActiveConversationChange;
+  });
+
+  const activeThreadConversationId =
+    view === 'thread' && conversationId !== '' ? conversationId : undefined;
+  useLayoutEffect(() => {
+    if (activeThreadConversationId !== undefined) {
+      reportedActiveConversationRef.current = activeThreadConversationId;
+      onActiveConversationChangeRef.current?.(activeThreadConversationId);
+    } else if (reportedActiveConversationRef.current !== undefined) {
+      reportedActiveConversationRef.current = undefined;
+      onActiveConversationChangeRef.current?.(undefined);
+    }
+    return () => {
+      if (reportedActiveConversationRef.current !== undefined) {
+        reportedActiveConversationRef.current = undefined;
+        onActiveConversationChangeRef.current?.(undefined);
+      }
+    };
+  }, [activeThreadConversationId]);
 
   // Marks the open conversation read exactly once per open: keyed only on
   // `conversationId`, so re-renders, polling ticks, and prop changes never re-fire it,
@@ -559,7 +606,12 @@ export function MessagesScreen({
     const target = conversationId;
     // #383: durable local read — the vault clear must not depend on the server RPC, and
     // a failed one must never resurface unread locally.
-    clearConversationUnread?.(target);
+    const clearResult = clearConversationUnreadRef.current?.(target);
+    if (clearResult instanceof Promise) {
+      void clearResult.catch(() => {
+        // Best-effort durable unread clear; vault faults surface at the shell boundary.
+      });
+    }
     let cancelled = false;
     api
       .markConversationRead({ conversationId: target, throughMessageId: '' })
@@ -568,7 +620,7 @@ export function MessagesScreen({
         setReadOverrideIds((current) =>
           current.has(target) ? current : new Set(current).add(target),
         );
-        onReadStateChanged?.();
+        onReadStateChangedRef.current?.();
       })
       .catch(() => {
         // Best-effort, matching `NotificationsScreen`'s `markReadThrough`: a failed
@@ -578,7 +630,7 @@ export function MessagesScreen({
     return () => {
       cancelled = true;
     };
-  }, [api, conversationId, onReadStateChanged, clearConversationUnread]);
+  }, [api, conversationId]);
 
   const fetchConversations = useCallback(
     (cursor: string): Promise<Page<Conversation>> =>
@@ -601,12 +653,13 @@ export function MessagesScreen({
   );
 
   // #383: this device's durable per-conversation unread, merged against the server count
-  // for the badge. Rebuilt whenever the visible list or the bound vault loader changes;
-  // no vault-backed sender means `conversationUnread` is undefined and the map stays
-  // empty (server count used as-is).
+  // for the badge. Rebuilt whenever the visible list, the bound vault loader, or the
+  // background-drain refresh token changes; no vault-backed sender means
+  // `conversationUnread` is undefined and the map stays empty (server count used as-is).
+  const listVisible = view === 'list';
   const [localUnreadMap, setLocalUnreadMap] = useState<ReadonlyMap<string, number>>(new Map());
   useEffect(() => {
-    if (conversationUnread === undefined) return;
+    if (conversationUnread === undefined || !listVisible) return;
     let cancelled = false;
     void (async () => {
       const entries = new Map<string, number>();
@@ -622,11 +675,23 @@ export function MessagesScreen({
       }
       if (cancelled) return;
       setLocalUnreadMap(entries);
+      // A previously read conversation that later receives new mail in the background
+      // must resurface its durable unread count rather than stay masked by `readOverrideIds`.
+      setReadOverrideIds((current) => {
+        let next: Set<string> | undefined;
+        for (const id of current) {
+          if ((entries.get(id) ?? 0) > 0) {
+            if (next === undefined) next = new Set(current);
+            next.delete(id);
+          }
+        }
+        return next ?? current;
+      });
     })();
     return () => {
       cancelled = true;
     };
-  }, [conversationUnread, conversations.items]);
+  }, [conversationUnread, conversations.items, listVisible, localUnreadRefreshToken]);
 
   // P19-017 / ADR 0032: the conversation list refreshes on `conversationListPollMs`
   // while it is the visible, focused list — not while a thread or the transcript
@@ -803,13 +868,22 @@ export function MessagesScreen({
           // Advance the render-safe clock so typing-edge TTL expiry is judged against the
           // time of this drain, not a render-time Date/now call.
           setDrainTickMs(Date.now());
+          if (drain.error !== undefined) {
+            setE2eeDrainError(drain.error);
+            consecutiveFailures += 1;
+          } else {
+            setE2eeDrainError(undefined);
+            // A successful drain collapses the backoff straight back to the base interval.
+            consecutiveFailures = 0;
+          }
+        } else {
+          setE2eeDrainError(undefined);
+          consecutiveFailures = 0;
         }
-        // A successful drain collapses the backoff straight back to the base interval.
-        consecutiveFailures = 0;
       } catch {
-        // Transient poll failures are invisible beyond the next tick's retry; nothing
-        // about a failed poll may be mistaken for "no messages". Each failure widens the
-        // gap up to the capped ceiling (P19-027 / issue #384).
+        // Transient poll failures never clear what earlier ticks rendered; surface fixed
+        // retry guidance and widen the gap up to the capped ceiling (P19-027 / issue #384).
+        setE2eeDrainError('Could not load new messages right now. Press Ctrl+R to retry.');
         consecutiveFailures += 1;
       }
       if (cancelled) return;
@@ -895,6 +969,7 @@ export function MessagesScreen({
     setPendingMessages([]);
     setThreadError(undefined);
     setE2eeRows([]);
+    setE2eeDrainError(undefined);
     setTypingEdges(new Map());
     setDrainTickMs(0);
     // Reopening re-baselines the security checks on purpose — acknowledging a change
@@ -915,6 +990,7 @@ export function MessagesScreen({
     setPendingMessages([]);
     setThreadError(undefined);
     setE2eeRows([]);
+    setE2eeDrainError(undefined);
     setTranscript({ status: 'hidden' });
   }
 
@@ -979,32 +1055,42 @@ export function MessagesScreen({
     }
   }
 
-  useInput(
-    (input, key) => {
-      if (key.escape) {
-        if (view === 'thread') backToList();
-        else if (view === 'transcript') {
-          // The transcript is a list-level overlay of one conversation; Esc lands on
-          // that conversation's row again.
-          backToList();
-        } else onBack?.();
-        return;
+  function handleKey(input: string, key: Key): boolean {
+    if (key.escape) {
+      if (view === 'thread') {
+        backToList();
+        return true;
       }
+      if (view === 'transcript') {
+        // The transcript is a list-level overlay of one conversation; Esc lands on
+        // that conversation's row again.
+        backToList();
+        return true;
+      }
+      if (onBack !== undefined) {
+        onBack();
+        return true;
+      }
+      return false;
+    }
 
-      if (view === 'list') {
-        if ((input === 'n' || input === ' ') && conversations.hasMore) {
-          conversations.loadMore();
-          return;
+    if (view === 'list') {
+      if ((input === 'n' || input === ' ') && conversations.hasMore) {
+        conversations.loadMore();
+        return true;
+      }
+      // Membership transcript takes precedence over list-movement's "jump to bottom":
+      // an E2EE row's G opens the signed transcript; other rows keep movement.
+      if (input === 'G') {
+        const conversation = conversations.items[effectiveListRow];
+        if (conversation !== undefined && isE2eeConversation(conversation)) {
+          loadTranscript(conversation.id);
+          return true;
         }
-        // Membership transcript takes precedence over list-movement's "jump to bottom":
-        // an E2EE row's G opens the signed transcript; other rows keep movement.
-        if (input === 'G') {
-          const conversation = conversations.items[effectiveListRow];
-          if (conversation !== undefined && isE2eeConversation(conversation)) {
-            loadTranscript(conversation.id);
-            return;
-          }
-        }
+      }
+      // `Ctrl+D` toggles the shell's direct-message drawer globally (`keymap.ts`), so let
+      // it pass through to the shell instead of consuming it for half-page list movement.
+      if (!isCtrlKey(input, key, 'd')) {
         const moved = movementTarget({
           input,
           key,
@@ -1015,61 +1101,92 @@ export function MessagesScreen({
         if (moved !== undefined) {
           setSelectedListRow(moved);
           setResetArmed(undefined);
-          return;
+          return true;
         }
-        if (input === 'R' && onResetSession !== undefined) {
-          const conversation = conversations.items[effectiveListRow];
-          if (conversation === undefined || !isE2eeConversation(conversation)) return;
-          if (resetArmed !== conversation.id) {
-            setResetArmed(conversation.id);
-            setResetNote(undefined);
-            return;
-          }
-          setResetArmed(undefined);
-          void onResetSession(conversation.id).then(
-            () => setResetNote('Session reset. Your next message starts a fresh one.'),
-            () => setResetNote('The session could not be reset.'),
-          );
-          return;
-        }
-        if (input === 's') {
-          const conversation = conversations.items[effectiveListRow];
-          if (conversation !== undefined && onOpenSafetyNumber !== undefined) {
-            const peer = peerActorIdOf(conversation, viewerActorId);
-            if (peer !== undefined) onOpenSafetyNumber(peer);
-          }
-          return;
-        }
-        if (key.return) {
-          const conversation = conversations.items[effectiveListRow];
-          if (conversation !== undefined) openConversation(conversation);
-        }
-        return;
       }
-
-      if (view === 'transcript') {
-        // Read-only overlay: every key other than Esc is ignored until the viewer backs out.
-        return;
+      if (input === 'R' && onResetSession !== undefined) {
+        const conversation = conversations.items[effectiveListRow];
+        if (conversation === undefined || !isE2eeConversation(conversation)) return false;
+        if (resetArmed !== conversation.id) {
+          setResetArmed(conversation.id);
+          setResetNote(undefined);
+          return true;
+        }
+        setResetArmed(undefined);
+        void onResetSession(conversation.id).then(
+          () => setResetNote('Session reset. Your next message starts a fresh one.'),
+          () => setResetNote('The session could not be reset.'),
+        );
+        return true;
       }
-
-      // Safety numbers and the membership transcript live on the *list* level, not in
-      // the thread: the thread owns every printable key for drafting, and stealing
-      // letters there would corrupt drafts. One Esc away keeps them unambiguous.
+      if (input === 's') {
+        const conversation = conversations.items[effectiveListRow];
+        if (conversation !== undefined && onOpenSafetyNumber !== undefined) {
+          const peer = peerActorIdOf(conversation, viewerActorId);
+          if (peer !== undefined) {
+            onOpenSafetyNumber(peer);
+            return true;
+          }
+        }
+        return false;
+      }
       if (key.return) {
-        void sendDraft();
-        return;
+        const conversation = conversations.items[effectiveListRow];
+        if (conversation !== undefined) {
+          openConversation(conversation);
+          return true;
+        }
       }
-      if (sending) return;
-      if (key.backspace || key.delete) {
-        setDraft((current) => Array.from(current).slice(0, -1).join(''));
-        return;
-      }
-      if (input !== '' && !key.ctrl && !key.meta) {
-        const safeInput = sanitizeForTerminal(input).replaceAll('\n', ' ');
-        setDraft((current) => Array.from(`${current}${safeInput}`).slice(0, 2_000).join(''));
-      }
+      return false;
+    }
+
+    if (view === 'transcript') {
+      // Read-only overlay: shell safety chords pass through; every other key is ignored
+      // until Esc backs out to the conversation list.
+      if (isCtrlKey(input, key, 'c') || isCtrlKey(input, key, 'p')) return false;
+      return true;
+    }
+
+    // Safety numbers and the membership transcript live on the *list* level, not in
+    // the thread: the thread owns every printable key for drafting, and stealing
+    // letters there would corrupt drafts. One Esc away keeps them unambiguous.
+    // Shell safety (`Ctrl+C`/`Ctrl+P`) and manual refresh (`Ctrl+R`, which the thread
+    // freshness copy advertises) deliberately pass through to the shell.
+    if (isCtrlKey(input, key, 'c') || isCtrlKey(input, key, 'p') || isCtrlKey(input, key, 'r')) {
+      return false;
+    }
+    if (key.return) {
+      void sendDraft();
+      return true;
+    }
+    if (sending) return true;
+    if (key.backspace || key.delete) {
+      setDraft((current) => Array.from(current).slice(0, -1).join(''));
+      return true;
+    }
+    if (input !== '' && !key.ctrl && !key.meta && !key.super && !key.hyper) {
+      const safeInput = sanitizeForTerminal(input).replaceAll('\n', ' ');
+      setDraft((current) => Array.from(`${current}${safeInput}`).slice(0, 2_000).join(''));
+    }
+    return true;
+  }
+
+  // Inside `App`, route through the shell's single key-layer stack so open threads own
+  // typing + single-Esc cleanly and modals always preempt this screen. When rendered
+  // standalone without a `KeyLayerProvider`, fall back to Ink's `useInput`.
+  const hasKeyLayerStack = useHasKeyLayerStack();
+  useKeyLayer(
+    {
+      id: 'messages',
+      onKey: handleKey,
     },
-    { isActive: isActive && isRawModeSupported },
+    isActive && hasKeyLayerStack,
+  );
+  useInput(
+    (input, key) => {
+      handleKey(input, key);
+    },
+    { isActive: isActive && !hasKeyLayerStack && isRawModeSupported },
   );
 
   const retentionCopy = retentionCopyFor(dmRetentionDays);
@@ -1184,6 +1301,13 @@ export function MessagesScreen({
           ) : null}
           {threadError === undefined ? null : (
             <Text color={theme.error}>{threadError} Enter retries with the same text.</Text>
+          )}
+          {e2eeDrainError === undefined ? null : (
+            <Text color={theme.error} wrap="wrap">
+              {e2eeDrainError.includes('Ctrl+R')
+                ? e2eeDrainError
+                : `${e2eeDrainError} Press Ctrl+R to retry.`}
+            </Text>
           )}
           {pendingMessages.map((message) => (
             <Text key={message.id}>

@@ -31,7 +31,7 @@ export interface UnreadVaultAccess {
   putOpaqueRecord(key: string, value: Uint8Array): Promise<void>;
 }
 
-function recordKey(conversationId: string): string {
+export function unreadRecordKey(conversationId: string): string {
   return `${CONVERSATION_UNREAD_RECORD_PREFIX}${conversationId}`;
 }
 
@@ -53,7 +53,7 @@ export async function loadUnread(
   vault: UnreadVaultAccess,
   conversationId: string,
 ): Promise<number | undefined> {
-  const bytes = await vault.getOpaqueRecord(recordKey(conversationId));
+  const bytes = await vault.getOpaqueRecord(unreadRecordKey(conversationId));
   if (bytes === undefined) return undefined;
   try {
     return decodeUnread(bytes);
@@ -68,12 +68,12 @@ export async function setUnread(
   conversationId: string,
   count: number,
 ): Promise<void> {
-  await vault.putOpaqueRecord(recordKey(conversationId), encodeUnread(count));
+  await vault.putOpaqueRecord(unreadRecordKey(conversationId), encodeUnread(count));
 }
 
 /** Marks the conversation read through on this device — survives a reload (issue #383). */
 export async function clearUnread(vault: UnreadVaultAccess, conversationId: string): Promise<void> {
-  await vault.putOpaqueRecord(recordKey(conversationId), encodeUnread(0));
+  await vault.putOpaqueRecord(unreadRecordKey(conversationId), encodeUnread(0));
 }
 
 /** The count to display for a conversation given the server's value and this device's

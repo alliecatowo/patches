@@ -36,9 +36,8 @@ import { vaultAccountKey, vaultDatabaseFilePath } from './vault-key-providers.js
  * `open()` refuses a vault whose generation is below the anchor instead of silently
  * downgrading into key reuse.
  *
- * Callers must serialize commits (await one mutation before starting the next): each
- * commit is a read-modify-write over the whole document, which is exactly what the
- * sequential send/receive paths in the ADR do anyway.
+ * Concurrent operations are serialized internally inside each store so overlapping
+ * read-modify-write commits never clobber sibling records or reuse a generation.
  */
 
 /** Result of opening a vault: what recovery did. */
@@ -66,9 +65,14 @@ export interface RatchetVaultStore {
    * state derived from the staged one (e.g. a receive that happened in between).
    */
   confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void>;
-  /** Plain durable update (session creation, receive-side advance). Throws if a
-   * staged send is pending — resolve it with `confirmRecord` first. */
-  updateRecord(sessionId: string, next: Uint8Array): Promise<void>;
+  /** Plain durable update (session creation, receive-side advance), optionally committing
+   * associated opaque records in the same vault generation. Throws if a staged send is
+   * pending on `sessionId` or any associated key — resolve it with `confirmRecord` first. */
+  updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void>;
   /** Removes a session (resync/recovery path). */
   deleteRecord(sessionId: string): Promise<void>;
   /** Explicit local wipe: destroys the key, the anchor, and every on-disk artifact. */
@@ -79,6 +83,20 @@ export interface RatchetVaultStore {
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && 'code' in error;
+}
+
+/** In-process vault temp files currently owned by an in-flight write. */
+const activeVaultTempPaths = new Set<string>();
+
+function parseVaultTempPid(prefix: string, name: string): number | undefined {
+  if (!name.startsWith(prefix) || !name.endsWith('.tmp')) return undefined;
+  const body = name.slice(prefix.length, -'.tmp'.length);
+  const dot = body.indexOf('.');
+  if (dot <= 0) return undefined;
+  const token = body.slice(0, dot);
+  if (!/^\d+$/.test(token)) return undefined;
+  const pid = Number.parseInt(token, 10);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
 }
 
 /** Best-effort hygiene: zeroize every buffer of `previous` that `next` did not keep
@@ -121,6 +139,27 @@ function withRecord(
   return next;
 }
 
+/** Applies a live update to `sessionId` together with any associated opaque records in one
+ * candidate map, rejecting self-collision or pending staged sends before any commit runs. */
+function applyMultiUpdate(
+  sessions: ReadonlyMap<string, VaultSessionRecord>,
+  sessionId: string,
+  next: Uint8Array,
+  associated?: ReadonlyMap<string, Uint8Array>,
+): Map<string, VaultSessionRecord> {
+  if (associated?.has(sessionId) === true) {
+    throw new VaultTransactionError('Associated records cannot replace the ratchet record.');
+  }
+  const updated = new Map(sessions);
+  for (const [key, value] of [[sessionId, next] as const, ...(associated ?? [])]) {
+    if (updated.get(key)?.staged !== undefined) {
+      throw new VaultTransactionError('Confirm the pending staged send before updating.');
+    }
+    updated.set(key, { live: value.slice(), staged: undefined });
+  }
+  return updated;
+}
+
 // ---------------------------------------------------------------------------
 // MemoryVaultStore — tests and the "nothing persisted" fallback tier
 // ---------------------------------------------------------------------------
@@ -130,6 +169,13 @@ export class MemoryVaultStore implements RatchetVaultStore {
   private generation = 0;
   private opened = false;
   private closed = false;
+  private operationTail: Promise<unknown> = Promise.resolve();
+
+  private exclusive<T>(operation: () => Promise<T> | T): Promise<T> {
+    const result = this.operationTail.then(operation, operation);
+    this.operationTail = result.catch(() => undefined);
+    return result;
+  }
 
   private assertUsable(): void {
     if (this.closed) throw new VaultTransactionError('The vault is closed.');
@@ -137,7 +183,7 @@ export class MemoryVaultStore implements RatchetVaultStore {
   }
 
   open(): Promise<VaultOpenInfo> {
-    return Promise.resolve().then(() => {
+    return this.exclusive(() => {
       if (this.closed) throw new VaultTransactionError('The vault is closed.');
       if (this.opened) throw new VaultTransactionError('The vault is already open.');
       this.opened = true;
@@ -149,79 +195,76 @@ export class MemoryVaultStore implements RatchetVaultStore {
     });
   }
 
-  private commit(next: Map<string, VaultSessionRecord>): Promise<void> {
-    return Promise.resolve().then(() => {
-      zeroizeEvicted(this.sessions, next);
-      this.sessions = next;
-      this.generation += 1;
-    });
+  private commit(next: Map<string, VaultSessionRecord>): void {
+    zeroizeEvicted(this.sessions, next);
+    this.sessions = next;
+    this.generation += 1;
   }
 
   listSessions(): Promise<string[]> {
-    return Promise.resolve().then(() => {
+    return this.exclusive(() => {
       this.assertUsable();
       return [...this.sessions.keys()];
     });
   }
 
   getRecord(sessionId: string): Promise<Uint8Array | undefined> {
-    return Promise.resolve().then(() => {
+    return this.exclusive(() => {
       this.assertUsable();
       return this.sessions.get(sessionId)?.live.slice();
     });
   }
 
-  async stageRecord(sessionId: string, next: Uint8Array): Promise<void> {
-    this.assertUsable();
-    await this.commit(
-      withRecord(this.sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
-          throw new VaultTransactionError('A staged send is already pending for this session.');
-        }
-        return { live: record.live, staged: next.slice() };
-      }),
-    );
+  stageRecord(sessionId: string, next: Uint8Array): Promise<void> {
+    return this.exclusive(() => {
+      this.assertUsable();
+      this.commit(
+        withRecord(this.sessions, sessionId, (record) => {
+          if (record.staged !== undefined) {
+            throw new VaultTransactionError('A staged send is already pending for this session.');
+          }
+          return { live: record.live, staged: next.slice() };
+        }),
+      );
+    });
   }
 
-  async confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void> {
-    this.assertUsable();
-    await this.commit(
-      withRecord(this.sessions, sessionId, (record) => {
-        if (record.staged === undefined) {
-          throw new VaultTransactionError('No staged send is pending for this session.');
-        }
-        return { live: (successor ?? record.staged).slice(), staged: undefined };
-      }),
-    );
+  confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void> {
+    return this.exclusive(() => {
+      this.assertUsable();
+      this.commit(
+        withRecord(this.sessions, sessionId, (record) => {
+          if (record.staged === undefined) {
+            throw new VaultTransactionError('No staged send is pending for this session.');
+          }
+          return { live: (successor ?? record.staged).slice(), staged: undefined };
+        }),
+      );
+    });
   }
 
-  async updateRecord(sessionId: string, next: Uint8Array): Promise<void> {
-    this.assertUsable();
-    if (!this.sessions.has(sessionId)) {
-      const created = new Map(this.sessions);
-      created.set(sessionId, { live: next.slice(), staged: undefined });
-      await this.commit(created);
-      return;
-    }
-    await this.commit(
-      withRecord(this.sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
-          throw new VaultTransactionError('Confirm the pending staged send before updating.');
-        }
-        return { live: next.slice(), staged: undefined };
-      }),
-    );
+  updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
+    return this.exclusive(() => {
+      this.assertUsable();
+      this.commit(applyMultiUpdate(this.sessions, sessionId, next, associated));
+    });
   }
 
-  async deleteRecord(sessionId: string): Promise<void> {
-    this.assertUsable();
-    const next = new Map(this.sessions);
-    if (!next.delete(sessionId)) return;
-    await this.commit(next);
+  deleteRecord(sessionId: string): Promise<void> {
+    return this.exclusive(() => {
+      this.assertUsable();
+      const next = new Map(this.sessions);
+      if (!next.delete(sessionId)) return;
+      this.commit(next);
+    });
   }
 
   wipe(): Promise<void> {
-    return Promise.resolve().then(() => {
+    return this.exclusive(() => {
       if (this.closed) return;
       zeroizeAll(this.sessions);
       this.sessions = new Map();
@@ -262,6 +305,7 @@ export class FileVaultStore implements RatchetVaultStore {
   private locked = false;
   private closed = false;
   private wiped = false;
+  private operationTail: Promise<unknown> = Promise.resolve();
 
   constructor(options: FileVaultStoreOptions) {
     this.provider = options.provider;
@@ -270,12 +314,21 @@ export class FileVaultStore implements RatchetVaultStore {
     this.operations = options.fileOperations ?? defaultVaultFileOperations();
   }
 
+  private exclusive<T>(operation: () => Promise<T> | T): Promise<T> {
+    const result = this.operationTail.then(operation, operation);
+    this.operationTail = result.catch(() => undefined);
+    return result;
+  }
+
   private get lockPath(): string {
     return `${this.path}.lock`;
   }
 
   private tempPath(): string {
-    return `${this.path}.${String(process.pid)}.${globalThis.crypto.randomUUID()}.tmp`;
+    return join(
+      dirname(this.path),
+      `${basename(this.path)}.${String(process.pid)}.${globalThis.crypto.randomUUID()}.tmp`,
+    );
   }
 
   private assertUsable(): OpenState {
@@ -348,56 +401,68 @@ export class FileVaultStore implements RatchetVaultStore {
     const discarded: string[] = [];
     for (const name of names) {
       if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
-      await this.operations.rm(join(directory, name), { force: true });
+      const candidate = join(directory, name);
+      if (activeVaultTempPaths.has(candidate)) continue;
+      const ownerPid = parseVaultTempPid(prefix, name);
+      if (
+        ownerPid !== undefined &&
+        ownerPid !== process.pid &&
+        this.operations.isProcessAlive(ownerPid)
+      ) {
+        continue;
+      }
+      await this.operations.rm(candidate, { force: true });
       discarded.push(name);
     }
     return discarded;
   }
 
-  async open(): Promise<VaultOpenInfo> {
-    if (this.closed || this.state !== undefined) {
-      throw new VaultTransactionError('The vault is already open or closed.');
-    }
-    await this.operations.mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-    await this.acquireLock();
-    let state: OpenState;
-    let discardedTempFiles: string[];
-    try {
-      // Torn writes from a crashed commit land in temp files, never the vault path
-      // (write-temp + rename); drop them and remember what was cleaned.
-      discardedTempFiles = await this.discardTempFiles();
-      state = await this.loadState();
-    } catch (error) {
-      await this.releaseLock();
-      throw error;
-    }
-    this.state = state;
-
-    // Crash/retry recovery: adopt every pending staged send so the reloaded state can
-    // never be behind anything already sent (no key/nonce reuse, P13-006).
-    const adopted: string[] = [];
-    for (const [sessionId, record] of state.sessions) {
-      if (record.staged !== undefined) {
-        state.sessions.set(sessionId, { live: record.staged, staged: undefined });
-        adopted.push(sessionId);
+  open(): Promise<VaultOpenInfo> {
+    return this.exclusive(async () => {
+      if (this.closed || this.state !== undefined) {
+        throw new VaultTransactionError('The vault is already open or closed.');
       }
-    }
-    if (adopted.length > 0) {
+      await this.operations.mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+      await this.acquireLock();
+      let state: OpenState;
+      let discardedTempFiles: string[];
       try {
-        await this.commit(state.sessions);
+        // Torn writes from a crashed commit land in temp files, never the vault path
+        // (write-temp + rename); drop them and remember what was cleaned.
+        discardedTempFiles = await this.discardTempFiles();
+        state = await this.loadState();
       } catch (error) {
-        // The adoption commit failed: the file still holds the pre-commit document, so
-        // a retry re-adopts. Fail now rather than continuing with unadopted state.
         await this.releaseLock();
-        this.state = undefined;
         throw error;
       }
-    }
-    return {
-      generation: state.generation,
-      adoptedStagedSessions: adopted,
-      discardedTempFiles,
-    };
+      this.state = state;
+
+      // Crash/retry recovery: adopt every pending staged send so the reloaded state can
+      // never be behind anything already sent (no key/nonce reuse, P13-006).
+      const adopted: string[] = [];
+      for (const [sessionId, record] of state.sessions) {
+        if (record.staged !== undefined) {
+          state.sessions.set(sessionId, { live: record.staged, staged: undefined });
+          adopted.push(sessionId);
+        }
+      }
+      if (adopted.length > 0) {
+        try {
+          await this.commit(state.sessions);
+        } catch (error) {
+          // The adoption commit failed: the file still holds the pre-commit document, so
+          // a retry re-adopts. Fail now rather than continuing with unadopted state.
+          await this.releaseLock();
+          this.state = undefined;
+          throw error;
+        }
+      }
+      return {
+        generation: state.generation,
+        adoptedStagedSessions: adopted,
+        discardedTempFiles,
+      };
+    });
   }
 
   private async loadState(): Promise<OpenState> {
@@ -434,6 +499,7 @@ export class FileVaultStore implements RatchetVaultStore {
     return { dataKey, sessions: new Map(document.sessions), generation: sealed.generation };
   }
 
+  /** Internal non-queued commit — callers MUST already hold `this.exclusive(...)`. */
   private async commit(sessions: Map<string, VaultSessionRecord>): Promise<void> {
     const state = this.assertUsable();
     const generation = state.generation + 1;
@@ -441,8 +507,11 @@ export class FileVaultStore implements RatchetVaultStore {
     const directory = dirname(this.path);
     await this.operations.mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary = this.tempPath();
+    activeVaultTempPaths.add(temporary);
+    let created = false;
     try {
       const handle = await this.operations.openWriteExclusive(temporary, 0o600);
+      created = true;
       try {
         await handle.writeFile(sealed);
         await handle.sync();
@@ -453,102 +522,129 @@ export class FileVaultStore implements RatchetVaultStore {
       await this.operations.rename(temporary, this.path);
       await this.operations.syncDirectory(directory);
     } catch (error) {
-      await this.operations.rm(temporary, { force: true });
+      zeroizeEvicted(sessions, state.sessions);
+      if (created) {
+        try {
+          await this.operations.rm(temporary, { force: true });
+        } catch {
+          // Best-effort cleanup of our own temporary; preserve the original commit error.
+        }
+      }
       throw error;
+    } finally {
+      activeVaultTempPaths.delete(temporary);
     }
-    zeroizeEvicted(state.sessions, sessions);
-    state.sessions = sessions;
-    state.generation = generation;
+    if (this.closed) {
+      zeroizeAll(sessions);
+    } else {
+      zeroizeEvicted(state.sessions, sessions);
+      state.sessions = sessions;
+      state.generation = generation;
+    }
     await this.provider.advanceGeneration(generation);
   }
 
   listSessions(): Promise<string[]> {
-    return Promise.resolve().then(() => [...this.assertUsable().sessions.keys()]);
+    return this.exclusive(() => [...this.assertUsable().sessions.keys()]);
   }
 
   getRecord(sessionId: string): Promise<Uint8Array | undefined> {
-    return Promise.resolve().then(() => this.assertUsable().sessions.get(sessionId)?.live.slice());
+    return this.exclusive(() => this.assertUsable().sessions.get(sessionId)?.live.slice());
   }
 
-  async stageRecord(sessionId: string, next: Uint8Array): Promise<void> {
-    const state = this.assertUsable();
-    await this.commit(
-      withRecord(state.sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
-          throw new VaultTransactionError('A staged send is already pending for this session.');
-        }
-        return { live: record.live, staged: next.slice() };
-      }),
-    );
+  stageRecord(sessionId: string, next: Uint8Array): Promise<void> {
+    return this.exclusive(async () => {
+      const state = this.assertUsable();
+      await this.commit(
+        withRecord(state.sessions, sessionId, (record) => {
+          if (record.staged !== undefined) {
+            throw new VaultTransactionError('A staged send is already pending for this session.');
+          }
+          return { live: record.live, staged: next.slice() };
+        }),
+      );
+    });
   }
 
-  async confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void> {
-    const state = this.assertUsable();
-    await this.commit(
-      withRecord(state.sessions, sessionId, (record) => {
-        if (record.staged === undefined) {
-          throw new VaultTransactionError('No staged send is pending for this session.');
-        }
-        return { live: (successor ?? record.staged).slice(), staged: undefined };
-      }),
-    );
+  confirmRecord(sessionId: string, successor?: Uint8Array): Promise<void> {
+    return this.exclusive(async () => {
+      const state = this.assertUsable();
+      await this.commit(
+        withRecord(state.sessions, sessionId, (record) => {
+          if (record.staged === undefined) {
+            throw new VaultTransactionError('No staged send is pending for this session.');
+          }
+          return { live: (successor ?? record.staged).slice(), staged: undefined };
+        }),
+      );
+    });
   }
 
-  async updateRecord(sessionId: string, next: Uint8Array): Promise<void> {
-    const state = this.assertUsable();
-    if (!state.sessions.has(sessionId)) {
-      const created = new Map(state.sessions);
-      created.set(sessionId, { live: next.slice(), staged: undefined });
-      await this.commit(created);
-      return;
-    }
-    await this.commit(
-      withRecord(state.sessions, sessionId, (record) => {
-        if (record.staged !== undefined) {
-          throw new VaultTransactionError('Confirm the pending staged send before updating.');
-        }
-        return { live: next.slice(), staged: undefined };
-      }),
-    );
+  updateRecord(
+    sessionId: string,
+    next: Uint8Array,
+    associated?: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
+    return this.exclusive(async () => {
+      const state = this.assertUsable();
+      await this.commit(applyMultiUpdate(state.sessions, sessionId, next, associated));
+    });
   }
 
-  async deleteRecord(sessionId: string): Promise<void> {
-    const state = this.assertUsable();
-    const next = new Map(state.sessions);
-    if (!next.delete(sessionId)) return;
-    await this.commit(next);
+  deleteRecord(sessionId: string): Promise<void> {
+    return this.exclusive(async () => {
+      const state = this.assertUsable();
+      const next = new Map(state.sessions);
+      if (!next.delete(sessionId)) return;
+      await this.commit(next);
+    });
   }
 
-  async wipe(): Promise<void> {
-    if (this.closed || this.wiped) return;
-    await this.provider.delete();
-    // Best-effort overwrite before unlink (ADR 0020 §4: JS wiping is hygiene, not a
-    // claimed control — the OS may retain the blocks regardless). Any failure here
-    // must not block the actual removal below.
-    try {
-      const bytes = await this.operations.readFile(this.path);
-      const overwrite = this.tempPath();
-      const handle = await this.operations.openWriteExclusive(overwrite, 0o600);
+  wipe(): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.closed || this.wiped) return;
+      await this.provider.delete();
+      // Best-effort overwrite before unlink (ADR 0020 §4: JS wiping is hygiene, not a
+      // claimed control — the OS may retain the blocks regardless). Any failure here
+      // must not block the actual removal below.
+      let overwrite: string | undefined;
+      let overwriteCreated = false;
       try {
-        await handle.writeFile(randomBytes(bytes.length));
-        await handle.sync();
+        const bytes = await this.operations.readFile(this.path);
+        overwrite = this.tempPath();
+        activeVaultTempPaths.add(overwrite);
+        const handle = await this.operations.openWriteExclusive(overwrite, 0o600);
+        overwriteCreated = true;
+        try {
+          await handle.writeFile(randomBytes(bytes.length));
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await this.operations.rename(overwrite, this.path);
+      } catch {
+        // Overwrite hygiene failed (or the vault file is already gone); the forced
+        // unlink below still performs the wipe.
+        if (overwrite !== undefined && overwriteCreated) {
+          try {
+            await this.operations.rm(overwrite, { force: true });
+          } catch {
+            // Best-effort cleanup of our own overwrite temp during wipe.
+          }
+        }
       } finally {
-        await handle.close();
+        if (overwrite !== undefined) activeVaultTempPaths.delete(overwrite);
       }
-      await this.operations.rename(overwrite, this.path);
-    } catch {
-      // Overwrite hygiene failed (or the vault file is already gone); the forced
-      // unlink below still performs the wipe.
-    }
-    await this.discardTempFiles();
-    await this.operations.rm(this.path, { force: true });
-    await this.releaseLock();
-    if (this.state !== undefined) {
-      zeroize(this.state.dataKey);
-      zeroizeAll(this.state.sessions);
-      this.state = undefined;
-    }
-    this.wiped = true;
+      await this.discardTempFiles();
+      await this.operations.rm(this.path, { force: true });
+      await this.releaseLock();
+      if (this.state !== undefined) {
+        zeroize(this.state.dataKey);
+        zeroizeAll(this.state.sessions);
+        this.state = undefined;
+      }
+      this.wiped = true;
+    });
   }
 
   close(): void {

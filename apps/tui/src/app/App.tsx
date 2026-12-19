@@ -6,6 +6,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,6 +27,11 @@ import type { InboxRow as E2eeReceivedRow } from '../e2ee/runtime.js';
 import { verifyActorChain } from '../e2ee/chain.js';
 import { verifyGroupControlEvents } from '../e2ee/group-control.js';
 import { createVaultE2eeSender, type VaultE2eeSender, type E2eeVaultFault } from './e2ee-send.js';
+import {
+  nextPollDelayMs,
+  TUI_BACKGROUND_MAIL_POLL_MS,
+  TUI_POLL_BACKOFF_MAX_MS,
+} from './poll-intervals.js';
 import { createEnrollmentTransport, createE2eeTransports } from './e2ee-transports.js';
 import { ENROLLMENT_PEER_WARNING_COPY } from '../e2ee/enrollment.js';
 import type { LocalDeviceIdentity } from '../e2ee/local-identity.js';
@@ -159,6 +165,12 @@ export interface AppProps {
   /** `patches visit @handle[/slug]` (P45-006) — opens straight to that actor's
    * Patches Page, one level above the timeline so `Esc` still lands somewhere. */
   initialPageTarget?: { handle: string; slug: string } | undefined;
+  /** Overridden in tests — defaults to `createVaultE2eeSender`, which opens the account's
+   * OS-keyring-wrapped file vault. */
+  e2eeSenderFactory?: ((activeSession: ActiveSession) => VaultE2eeSender) | undefined;
+  /** How often background E2EE mailbox polling drains non-active conversations (issue #403).
+   * Tests pass a small value; production defaults to `TUI_BACKGROUND_MAIL_POLL_MS`. */
+  backgroundMailPollMs?: number | undefined;
 }
 
 /** Optimistic overlay for one post's reaction state (P4-004, spec §79) — only the
@@ -207,6 +219,43 @@ function quoteDraft(target: Post): ComposeDraft {
   };
 }
 
+/**
+ * Owns the single cached `VaultE2eeSender` for the signed-in account and enforces
+ * clearing the live pointer BEFORE calling `close()` so any in-flight poll observes
+ * cancellation synchronously before the underlying vault closes.
+ */
+class E2eeSenderCache {
+  private entry: { readonly key: string; readonly sender: VaultE2eeSender } | undefined;
+
+  peek(key: string): VaultE2eeSender | undefined {
+    return this.entry?.key === key ? this.entry.sender : undefined;
+  }
+
+  isCurrent(sender: VaultE2eeSender): boolean {
+    return this.entry?.sender === sender;
+  }
+
+  getOrCreate(key: string, create: () => VaultE2eeSender): VaultE2eeSender {
+    if (this.entry?.key === key) return this.entry.sender;
+    const previous = this.entry;
+    this.entry = undefined;
+    previous?.sender.close();
+    const sender = create();
+    this.entry = { key, sender };
+    return sender;
+  }
+
+  dropIfKey(key: string): void {
+    if (this.entry?.key === key) this.entry = undefined;
+  }
+
+  close(): void {
+    const previous = this.entry;
+    this.entry = undefined;
+    previous?.sender.close();
+  }
+}
+
 /** After signing in, a stack rooted on the local timeline should be rooted on home
  * instead — without throwing away wherever the viewer had navigated to. */
 function promoteRootToHome(stack: NavStack): NavStack {
@@ -226,6 +275,8 @@ export function App({
   openMediaOptions,
   pageEditorOptions,
   pageDraftStore,
+  e2eeSenderFactory,
+  backgroundMailPollMs = TUI_BACKGROUND_MAIL_POLL_MS,
 }: AppProps): ReactElement {
   const { exit } = useApp();
   const { isRawModeSupported } = useStdin();
@@ -402,6 +453,11 @@ export function App({
     () => new SessionManager({ api, store: credentialStore, nodeOrigin: api.target }),
   );
   const [session, setSession] = useState<ActiveSession | undefined>(sessionManager.session);
+  const sessionRef = useRef<ActiveSession | undefined>(session);
+  useLayoutEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+  const sessionUserId = session?.userId;
   // Stable across renders (sessionManager is a `useState` initializer) — passed to
   // screens that key an effect off it (`ProfileScreen`'s relationship fetch); an
   // inline `() => sessionManager.ensureAccessToken()` would be a new function every
@@ -523,25 +579,6 @@ export function App({
     notify('Safety number marked as compared for this session.', 'success');
   }
 
-  // B-112 diagnostics: keep the issue reporter's capability snapshot current so a
-  // `:report` bundle always describes the session it came from (plain/linear mode,
-  // whether the node advertises E2EE, whether this device has an enrolled vault).
-  // Read lazily at submit time — never during render — because the vault answer lives
-  // behind `e2eeSenderRef`, which only event handlers may touch.
-  function issueReporterCapabilities(): Record<string, boolean> {
-    const key = session === undefined ? undefined : `${api.target}:${session.userId}`;
-    const sender =
-      key !== undefined && e2eeSenderRef.current?.key === key
-        ? e2eeSenderRef.current.sender
-        : undefined;
-    return {
-      plainMode: plainEffective,
-      linearMode,
-      e2eeAdvertised: e2eeCapabilityState !== undefined,
-      vaultEnrolled: sender?.enrolled() === true,
-    };
-  }
-
   // B-112 diagnostics: capture the last rendered frame's visible text by teeing the
   // app's own stdout stream — Ink writes every frame there, so the reporter keeps a
   // plain-text tail of whatever was last on screen (redacted again at bundle build).
@@ -559,33 +596,80 @@ export function App({
   // flow — and `enrolled()` gates send/poll exactly as before.
   const [e2eeVaultFault, setE2eeVaultFault] = useState<E2eeVaultFault | undefined>(undefined);
   const [e2eeEnrolledDeviceId, setE2eeEnrolledDeviceId] = useState<string | undefined>(undefined);
-  const e2eeSenderRef = useRef<{ key: string; sender: VaultE2eeSender } | undefined>(undefined);
+  const [localUnreadRefreshToken, setLocalUnreadRefreshToken] = useState(0);
+  const [e2eeSenders] = useState(() => new E2eeSenderCache());
+  // B-112 diagnostics: keep the issue reporter's capability snapshot current so a
+  // `:report` bundle always describes the session it came from (plain/linear mode,
+  // whether the node advertises E2EE, whether this device has an enrolled vault).
+  // Read lazily at submit time — never during render.
+  function issueReporterCapabilities(): Record<string, boolean> {
+    const key = session === undefined ? undefined : `${api.target}:${session.userId}`;
+    const sender = key === undefined ? undefined : e2eeSenders.peek(key);
+    return {
+      plainMode: plainEffective,
+      linearMode,
+      e2eeAdvertised: e2eeCapabilityState !== undefined,
+      vaultEnrolled: sender?.enrolled() === true,
+    };
+  }
+  const mainActiveConversationRef = useRef<string | undefined>(undefined);
+  const drawerActiveConversationRef = useRef<string | undefined>(undefined);
+  const triggerBackgroundPollRef = useRef<(() => void) | undefined>(undefined);
+  const handleMainActiveConversationChange = useCallback(
+    (conversationId: string | undefined): void => {
+      mainActiveConversationRef.current = conversationId;
+    },
+    [],
+  );
+  const handleDrawerActiveConversationChange = useCallback(
+    (conversationId: string | undefined): void => {
+      drawerActiveConversationRef.current = conversationId;
+    },
+    [],
+  );
   const allowInsecureCredentialFile = isTruthy(env.PATCHES_ALLOW_INSECURE_CREDENTIAL_FILE);
+  /** Closes the cached E2EE sender and clears session-bound E2EE state on logout/switch. */
+  function teardownE2eeSession(): void {
+    mainActiveConversationRef.current = undefined;
+    drawerActiveConversationRef.current = undefined;
+    triggerBackgroundPollRef.current = undefined;
+    e2eeSenders.close();
+    setE2eeEnrolledDeviceId(undefined);
+    setE2eeVaultFault(undefined);
+  }
   const e2eeSenderFor = useCallback(
     (activeSession: ActiveSession): VaultE2eeSender => {
       const key = `${api.target}:${activeSession.userId}`;
-      const existing = e2eeSenderRef.current;
-      if (existing?.key === key) return existing.sender;
-      existing?.sender.close();
-      const created = createVaultE2eeSender({
-        account: { nodeOrigin: api.target, userId: activeSession.userId },
-        allowInsecureKeyFile: allowInsecureCredentialFile,
-        // B-107: once an identity exists (restored or freshly enrolled), this builds
-        // its authenticated transports. Kept here — not inside e2ee-send — so the
-        // vault layer stays transport-free.
-        buildTransports: (identity: LocalDeviceIdentity, vault: RatchetSessionVault) =>
-          createE2eeTransports({
-            api,
-            accessToken: ensureAccessToken,
-            identity,
-            pinVault: vault,
-          }),
-      });
-      e2eeSenderRef.current = { key, sender: created };
-      return created;
+      return e2eeSenders.getOrCreate(key, () =>
+        e2eeSenderFactory !== undefined
+          ? e2eeSenderFactory(activeSession)
+          : createVaultE2eeSender({
+              account: { nodeOrigin: api.target, userId: activeSession.userId },
+              allowInsecureKeyFile: allowInsecureCredentialFile,
+              // B-107: once an identity exists (restored or freshly enrolled), this builds
+              // its authenticated transports. Kept here — not inside e2ee-send — so the
+              // vault layer stays transport-free.
+              buildTransports: (identity: LocalDeviceIdentity, vault: RatchetSessionVault) =>
+                createE2eeTransports({
+                  api,
+                  accessToken: ensureAccessToken,
+                  identity,
+                  pinVault: vault,
+                }),
+            }),
+      );
     },
-    [api, ensureAccessToken, allowInsecureCredentialFile],
+    [api, ensureAccessToken, allowInsecureCredentialFile, e2eeSenderFactory, e2eeSenders],
   );
+  // Release the vault lock cleanly on app unmount (process exit / restart).
+  useEffect(() => {
+    return () => {
+      mainActiveConversationRef.current = undefined;
+      drawerActiveConversationRef.current = undefined;
+      triggerBackgroundPollRef.current = undefined;
+      e2eeSenders.close();
+    };
+  }, [e2eeSenders]);
   /** Actor id for enrollment material (certificates bind actor + device). */
   function actorIdFor(activeSession: ActiveSession): string {
     return activeSession.actor?.id ?? activeSession.userId;
@@ -596,34 +680,65 @@ export function App({
    * fault here is sticky and surfaced like any other; absence just stays dormant.
    */
   useEffect(() => {
-    if (session === undefined) return;
+    const activeSession = sessionRef.current;
+    if (sessionUserId === undefined || activeSession === undefined) {
+      if (sessionUserId === undefined) {
+        mainActiveConversationRef.current = undefined;
+        drawerActiveConversationRef.current = undefined;
+        triggerBackgroundPollRef.current = undefined;
+        e2eeSenders.close();
+      }
+      return;
+    }
     let cancelled = false;
-    const sender = e2eeSenderFor(session);
+    const sender = e2eeSenderFor(activeSession);
     void sender
       .restoreEnrollment()
       .then(async (identity) => {
-        if (!cancelled && identity !== undefined) setE2eeEnrolledDeviceId(identity.deviceId);
+        if (
+          cancelled ||
+          sessionRef.current?.userId !== sessionUserId ||
+          !e2eeSenders.isCurrent(sender)
+        ) {
+          return;
+        }
+        setE2eeEnrolledDeviceId(identity?.deviceId);
         // P2-C1: an authority device replaces its device keys before (or after) the
         // certificate lapses. Best effort and silent on failure: a still-valid identity keeps
         // working and the next start retries; a lapsed linked device is offered the re-link
         // flow from the Devices screen instead.
         try {
           const renewal = await sender.renewCertificate({
-            actorId: session.actor?.id ?? session.userId,
+            actorId: activeSession.actor?.id ?? activeSession.userId,
             transport: createEnrollmentTransport({ api, accessToken: ensureAccessToken }),
           });
-          if (!cancelled && renewal.status === 'renewed') {
+          if (
+            !cancelled &&
+            sessionRef.current?.userId === sessionUserId &&
+            e2eeSenders.isCurrent(sender) &&
+            renewal.status === 'renewed'
+          ) {
             setE2eeEnrolledDeviceId(renewal.record.identity.deviceId);
           }
         } catch {
           // Nothing was changed by a failed renewal; see the comment above.
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (
+          cancelled ||
+          sessionRef.current?.userId !== sessionUserId ||
+          !e2eeSenders.isCurrent(sender)
+        ) {
+          return;
+        }
+        const nextFault = sender.fault();
+        if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+      });
     return () => {
       cancelled = true;
     };
-  }, [session, e2eeSenderFor, api, ensureAccessToken]);
+  }, [sessionUserId, e2eeSenderFor, e2eeSenders, api, ensureAccessToken]);
   /**
    * B-107: the Accounts/Devices entry point's action — runs device enrollment through
    * the sender's own vault and returns what the screen should tell the viewer.
@@ -811,15 +926,41 @@ export function App({
    */
   const receiveE2eeRows = useCallback(
     (conversationId: string): Promise<E2eeDrain> => {
-      const sender = session === undefined ? undefined : e2eeSenderFor(session);
-      if (sender === undefined || !sender.enrolled()) return Promise.resolve({ rows: [] });
+      const sender =
+        session === undefined || sessionRef.current?.userId !== session.userId
+          ? undefined
+          : e2eeSenderFor(session);
+      // Keying on `e2eeEnrolledDeviceId` ensures an already-open thread drains immediately
+      // once startup `restoreEnrollment()` binds the device instead of waiting 5s.
+      if (
+        sender === undefined ||
+        (e2eeEnrolledDeviceId === undefined && !sender.enrolled()) ||
+        !sender.enrolled()
+      ) {
+        return Promise.resolve({ rows: [] });
+      }
       // The open thread is being read live — never count its drain toward durable unread.
-      return sender.pollMailbox(conversationId, { reading: true }).then((result) => ({
-        rows: result.rows,
-        ...(result.controls !== undefined ? { controls: result.controls } : {}),
-      }));
+      return sender
+        .pollMailbox(conversationId, { reading: true })
+        .then((result): E2eeDrain => {
+          const nextFault = sender.fault();
+          if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+          return {
+            rows: result.rows,
+            ...(result.controls !== undefined ? { controls: result.controls } : {}),
+            ...(result.error !== undefined ? { error: result.error } : {}),
+          };
+        })
+        .catch((): E2eeDrain => {
+          const nextFault = sender.fault();
+          if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+          return {
+            rows: [],
+            error: 'Could not receive encrypted messages right now. Press Ctrl+R to retry.',
+          };
+        });
     },
-    [session, e2eeSenderFor],
+    [session, e2eeEnrolledDeviceId, e2eeSenderFor],
   );
   /**
    * #383: this device's durable per-conversation unread, read back from the vault.
@@ -829,7 +970,10 @@ export function App({
    */
   const conversationUnreadFn = useCallback(
     (conversationId: string): Promise<number | undefined> => {
-      const sender = session === undefined ? undefined : e2eeSenderFor(session);
+      const sender =
+        session === undefined || sessionRef.current?.userId !== session.userId
+          ? undefined
+          : e2eeSenderFor(session);
       return sender === undefined
         ? Promise.resolve(undefined)
         : sender.conversationUnread(conversationId);
@@ -842,9 +986,15 @@ export function App({
    */
   const clearConversationUnreadFn = useCallback(
     (conversationId: string): void => {
-      const sender = session === undefined ? undefined : e2eeSenderFor(session);
+      const sender =
+        session === undefined || sessionRef.current?.userId !== session.userId
+          ? undefined
+          : e2eeSenderFor(session);
       if (sender === undefined) return;
-      void sender.clearConversationUnread(conversationId);
+      void sender.clearConversationUnread(conversationId).catch(() => {
+        const nextFault = sender.fault();
+        if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+      });
     },
     [session, e2eeSenderFor],
   );
@@ -854,16 +1004,15 @@ export function App({
     if (session === undefined) return;
     const key = `${api.target}:${session.userId}`;
     try {
-      if (e2eeSenderRef.current?.key === key) {
-        await e2eeSenderRef.current.sender.wipe();
+      const existing = e2eeSenders.peek(key);
+      if (existing !== undefined) {
+        await existing.wipe();
       } else {
         await wipeE2eeState({ account: { nodeOrigin: api.target, userId: session.userId } });
       }
     } finally {
-      if (e2eeSenderRef.current?.key === key) {
-        // `sender.wipe()` already closed itself; drop the cache either way.
-        e2eeSenderRef.current = undefined;
-      }
+      // `sender.wipe()` already closed itself; drop the cache either way.
+      e2eeSenders.dropIfKey(key);
       setE2eeVaultFault(undefined);
       // A wiped vault no longer holds an enrollment either (B-107).
       setE2eeEnrolledDeviceId(undefined);
@@ -919,12 +1068,143 @@ export function App({
   // Bumped by `NotificationsScreen`'s `m` so the status-bar badge doesn't wait for
   // `useUnreadCount`'s next screen-change/60s refresh (`screenKey` below).
   const [unreadNonce, setUnreadNonce] = useState(0);
+  const handleReadStateChanged = useCallback(() => setUnreadNonce((current) => current + 1), []);
   const unreadCount = useUnreadCount(
     api,
     session !== undefined,
     ensureAccessToken,
     `${screen}:${String(unreadNonce)}`,
   );
+
+  // Issue #403: coordinated single-flight background E2EE mailbox polling while signed in
+  // with an enrolled device. Drains non-active conversations in `reading: false` mode so
+  // durable local unread stays accurate even away from Messages, backs off on transient
+  // errors (both `{ error }` data returns and thrown rejections), and fences cleanly on
+  // logout, account switch, or unmount.
+  useEffect(() => {
+    const activeSession = sessionRef.current;
+    if (
+      sessionUserId === undefined ||
+      activeSession === undefined ||
+      e2eeEnrolledDeviceId === undefined
+    ) {
+      triggerBackgroundPollRef.current = undefined;
+      return;
+    }
+    const sender = e2eeSenderFor(activeSession);
+    const userId = sessionUserId;
+    const target = api.target;
+    const baseDelayMs = Math.max(10, backgroundMailPollMs);
+    let cancelled = false;
+    let inFlight = false;
+    let rerunRequested = false;
+    let consecutiveFailures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const stopped = (): boolean =>
+      cancelled ||
+      sessionRef.current?.userId !== userId ||
+      api.target !== target ||
+      !e2eeSenders.isCurrent(sender);
+
+    function clearTimer(): void {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    function scheduleNext(): void {
+      clearTimer();
+      if (stopped()) return;
+      const delay = nextPollDelayMs(
+        consecutiveFailures,
+        baseDelayMs,
+        Math.max(baseDelayMs, TUI_POLL_BACKOFF_MAX_MS),
+      );
+      timer = setTimeout(() => {
+        timer = undefined;
+        void runOnce();
+      }, delay);
+    }
+
+    async function runOnce(): Promise<void> {
+      if (stopped()) return;
+      if (inFlight) {
+        rerunRequested = true;
+        return;
+      }
+      clearTimer();
+      inFlight = true;
+      let failed = false;
+      try {
+        const result = await sender.pollBackground({
+          activeConversation: () =>
+            drawerActiveConversationRef.current ?? mainActiveConversationRef.current,
+          isConversationActive: (conversationId) =>
+            conversationId === mainActiveConversationRef.current ||
+            conversationId === drawerActiveConversationRef.current,
+          stopped,
+          onCommitted: () => {
+            if (stopped()) return;
+            setLocalUnreadRefreshToken((current) => current + 1);
+            setUnreadNonce((current) => current + 1);
+          },
+        });
+        if (stopped()) return;
+        const nextFault = sender.fault();
+        if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+        if (result.error !== undefined) {
+          failed = true;
+        }
+      } catch {
+        if (stopped()) return;
+        failed = true;
+        const nextFault = sender.fault();
+        if (nextFault !== undefined) setE2eeVaultFault(nextFault);
+      } finally {
+        inFlight = false;
+      }
+      if (stopped()) return;
+      consecutiveFailures = failed ? consecutiveFailures + 1 : 0;
+      if (rerunRequested) {
+        rerunRequested = false;
+        void runOnce();
+        return;
+      }
+      scheduleNext();
+    }
+
+    triggerBackgroundPollRef.current = () => {
+      if (stopped()) return;
+      if (inFlight) {
+        rerunRequested = true;
+        return;
+      }
+      void runOnce();
+    };
+
+    void runOnce();
+    return () => {
+      cancelled = true;
+      clearTimer();
+      triggerBackgroundPollRef.current = undefined;
+    };
+  }, [
+    sessionUserId,
+    e2eeEnrolledDeviceId,
+    e2eeSenderFor,
+    e2eeSenders,
+    api.target,
+    backgroundMailPollMs,
+  ]);
+
+  const lastBackgroundFeedNonceRef = useRef(feedNonce);
+  useEffect(() => {
+    if (feedNonce === lastBackgroundFeedNonceRef.current) return;
+    lastBackgroundFeedNonceRef.current = feedNonce;
+    triggerBackgroundPollRef.current?.();
+  }, [feedNonce]);
 
   // Auto sign-in from a stored refresh token, and resume an unsent draft — both
   // best-effort: nothing here should block first render (spec §80/§37). `sessionManager`
@@ -934,6 +1214,7 @@ export function App({
     void sessionManager.restore().then(
       (restored) => {
         if (restored === undefined) return;
+        sessionRef.current = restored;
         setSession(restored);
         // Only if the viewer hasn't already gone somewhere themselves.
         if (!navigated.current) setStack((current) => promoteRootToHome(current));
@@ -952,11 +1233,10 @@ export function App({
   // Saved presentation preferences for this node+actor (P12-113). `--theme`/
   // `PATCHES_THEME` still win: `resolveTheme` is handed both, and the saved value only
   // applies when nothing higher-priority was set (P12-101's precedence).
-  const sessionActorId = session?.userId;
   useEffect(() => {
-    if (sessionActorId === undefined) return;
+    if (sessionUserId === undefined) return;
     let cancelled = false;
-    void preferences.get({ nodeOrigin: api.target, actorId: sessionActorId }).then(
+    void preferences.get({ nodeOrigin: api.target, actorId: sessionUserId }).then(
       (saved) => {
         if (cancelled || saved === undefined) return;
         const resolution = resolveTheme({
@@ -992,7 +1272,7 @@ export function App({
     env.PATCHES_PLAIN,
     env.PATCHES_THEME,
     preferences,
-    sessionActorId,
+    sessionUserId,
   ]);
 
   useEffect(() => {
@@ -1468,8 +1748,21 @@ export function App({
 
   /** `x` on the accounts screen (B-022) — signs out and returns to a logged-out root. */
   async function logout(): Promise<void> {
-    await sessionManager.logout();
+    sessionRef.current = undefined;
+    teardownE2eeSession();
     setSession(undefined);
+    setDmDrawerRequested(false);
+    setDrawerRequested(false);
+    try {
+      await sessionManager.logout();
+    } catch {
+      // Local credentials and session are already cleared in SessionManager's finally.
+    } finally {
+      if (sessionRef.current === undefined) {
+        teardownE2eeSession();
+      }
+    }
+    if (sessionRef.current !== undefined) return;
     setReactionOverrides(new Map());
     // B-043's background-snapshot cache is shared across mounts by design — clear it
     // here for the same reason `reactionOverrides` is cleared above: a signed-out
@@ -2052,6 +2345,8 @@ export function App({
   }
 
   function openCommandPalette(): void {
+    setPendingGo(false);
+    pendingPaneRef.current = false;
     modals.push({
       id: 'command-palette',
       title: 'Commands',
@@ -2085,6 +2380,41 @@ export function App({
       exit();
       return;
     }
+    // Complete an already-armed `g <key>` / `Ctrl+W <key>` prefix before screen key layers
+    // run, so fast-typed coalesced chords (`g s`, `g n`, `Ctrl+W h`) are never stolen by a
+    // list screen's single-letter bindings while still letting `Ctrl+P` escape to the palette.
+    if (pendingGoRef.current && !isCtrlKey(input, key, 'p')) {
+      setPendingGo(false);
+      const allowSplit = pendingGoAllowSplitRef.current;
+      pendingGoAllowSplitRef.current = false;
+      if (input === 'p') openOwnProfile();
+      else if (input === 'l') goTo({ screen: 'local' });
+      else if (input === 'h') requireSession({ screen: 'home' });
+      else if (input === 's') goTo({ screen: 'search' });
+      else if (input === 'b') requireSession({ screen: 'bookmarks' });
+      else if (input === 'n') requireSession({ screen: 'notifications' });
+      else if (input === 'v') openOwnPage({ allowSplit });
+      else if (input === 'e') requireSession({ screen: 'editProfile' });
+      else if (input === 'd') requireSession({ screen: 'messages' });
+      else if (input === 'c') {
+        notify(`g ${input} is registered but its screen is not connected yet.`, 'error');
+      } else if (input === 'g') {
+        setListJump((current) => ({ edge: 'top', nonce: (current?.nonce ?? 0) + 1 }));
+      }
+      return;
+    }
+    // `Ctrl+W h` / `Ctrl+W l` — B-048's directional alias to `Tab`: `h` focuses the
+    // primary pane, `l` the secondary, matching the owner's tmux/vim muscle memory.
+    // A no-op (still consumes the key) when the screen isn't split, same as `Tab`
+    // above.
+    if (pendingPaneRef.current && !isCtrlKey(input, key, 'p')) {
+      pendingPaneRef.current = false;
+      if (splitActive) {
+        if (input === 'h') setPaneFocusSecondary(false);
+        else if (input === 'l') setPaneFocusSecondary(true);
+      }
+      return;
+    }
     if (inputLayers.dispatch(input, key)) return;
     if (modals.top !== undefined && key.escape) {
       closeTopModal();
@@ -2109,38 +2439,6 @@ export function App({
       openCommandPalette();
       return;
     }
-    if (pendingGoRef.current) {
-      setPendingGo(false);
-      const allowSplit = pendingGoAllowSplitRef.current;
-      pendingGoAllowSplitRef.current = false;
-      if (input === 'p') openOwnProfile();
-      else if (input === 'l') goTo({ screen: 'local' });
-      else if (input === 'h') requireSession({ screen: 'home' });
-      else if (input === 's') goTo({ screen: 'search' });
-      else if (input === 'b') requireSession({ screen: 'bookmarks' });
-      else if (input === 'n') requireSession({ screen: 'notifications' });
-      else if (input === 'v') openOwnPage({ allowSplit });
-      else if (input === 'e') requireSession({ screen: 'editProfile' });
-      else if (input === 'd') requireSession({ screen: 'messages' });
-      else if (input === 'c') {
-        notify(`g ${input} is registered but its screen is not connected yet.`, 'error');
-      } else if (input === 'g') {
-        setListJump((current) => ({ edge: 'top', nonce: (current?.nonce ?? 0) + 1 }));
-      }
-      return;
-    }
-    // `Ctrl+W h` / `Ctrl+W l` — B-048's directional alias to `Tab`: `h` focuses the
-    // primary pane, `l` the secondary, matching the owner's tmux/vim muscle memory.
-    // A no-op (still consumes the key) when the screen isn't split, same as `Tab`
-    // above.
-    if (pendingPaneRef.current) {
-      pendingPaneRef.current = false;
-      if (splitActive) {
-        if (input === 'h') setPaneFocusSecondary(false);
-        else if (input === 'l') setPaneFocusSecondary(true);
-      }
-      return;
-    }
     if (key.tab && splitActive) {
       setPaneFocusSecondary((current) => !current);
       return;
@@ -2154,8 +2452,9 @@ export function App({
       // handler stands down rather than racing it closed mid-thread. Signed out, the
       // drawer renders nothing to consume the key, so this is the only path left.
       if (drawerRequested) setDrawerRequested(false);
-      else if (dmDrawerRequested && session === undefined) setDmDrawerRequested(false);
-      else if (dmDrawerRequested) {
+      else if (dmDrawerRequested && (!dmDrawerOpen || session === undefined))
+        setDmDrawerRequested(false);
+      else if (dmDrawerOpen) {
         /* MessagesScreen's own `onBack` closes it (see the drawer's JSX above). */
       } else back();
       return;
@@ -2268,7 +2567,7 @@ export function App({
     return `${String(stack.length)}:${target.screen}`;
   }
 
-  function renderEntry(target: NavEntry, active: boolean): ReactNode {
+  function renderEntry(target: NavEntry, active: boolean, forOverlayBackground = false): ReactNode {
     const listActive = active && listIsActive;
     switch (target.screen) {
       case 'help':
@@ -2582,7 +2881,7 @@ export function App({
         return session === undefined ? null : (
           <MessagesScreen
             api={messagesApi}
-            isActive={active}
+            isActive={active && overlayEntry === undefined && !anyDrawerOpen}
             initialConversationId={target.conversationId}
             viewerActorId={session.userId}
             dmRetentionDays={dmRetentionDays}
@@ -2599,8 +2898,12 @@ export function App({
               setStack((s) => push(s, { screen: 'safetyNumber', targetActorId: actorId }))
             }
             onResetSession={resetSecureSessionFor}
-            onReadStateChanged={() => setUnreadNonce((current) => current + 1)}
+            onReadStateChanged={handleReadStateChanged}
             refreshToken={feedNonce}
+            onActiveConversationChange={
+              forOverlayBackground ? undefined : handleMainActiveConversationChange
+            }
+            localUnreadRefreshToken={localUnreadRefreshToken}
           />
         );
       case 'bookmarks':
@@ -2624,7 +2927,7 @@ export function App({
               setStack((s) => push(s, { screen: 'messages', conversationId }))
             }
             onOpenAuthor={(actor) => openProfile(actor.id, actor)}
-            onReadStateChanged={() => setUnreadNonce((current) => current + 1)}
+            onReadStateChanged={handleReadStateChanged}
           />
         );
       case 'report':
@@ -2681,6 +2984,10 @@ export function App({
             isActive={active}
             onCancel={back}
             onSuccess={(newSession) => {
+              if (sessionRef.current?.userId !== newSession.userId) {
+                teardownE2eeSession();
+              }
+              sessionRef.current = newSession;
               setSession(newSession);
               // A stale overlay from before signing in would mask the server's real
               // viewer state for this account.
@@ -2733,8 +3040,8 @@ export function App({
   }
 
   const paneRows = Math.max(1, regionRows - 1);
-  const screenRegion =
-    presentation.mode === 'split' ? (
+  function buildScreenRegion(forOverlayBackground = false): ReactNode {
+    return presentation.mode === 'split' ? (
       <SplitPane
         width={contentColumns}
         height={regionRows}
@@ -2745,14 +3052,22 @@ export function App({
         primary={
           <ContentSizeProvider size={{ rows: paneRows, columns: layoutPlan.leftWidth }}>
             <ErrorBoundary key={boundaryKey(presentation.primary)}>
-              {renderEntry(presentation.primary, focusedPane === 'primary' && screenIsActive)}
+              {renderEntry(
+                presentation.primary,
+                focusedPane === 'primary' && screenIsActive,
+                forOverlayBackground,
+              )}
             </ErrorBoundary>
           </ContentSizeProvider>
         }
         secondary={
           <ContentSizeProvider size={{ rows: paneRows, columns: layoutPlan.rightWidth }}>
             <ErrorBoundary key={boundaryKey(presentation.secondary)}>
-              {renderEntry(presentation.secondary, focusedPane === 'secondary' && screenIsActive)}
+              {renderEntry(
+                presentation.secondary,
+                focusedPane === 'secondary' && screenIsActive,
+                forOverlayBackground,
+              )}
             </ErrorBoundary>
           </ContentSizeProvider>
         }
@@ -2760,10 +3075,12 @@ export function App({
     ) : (
       <ContentSizeProvider size={{ rows: regionRows, columns: contentColumns }}>
         <ErrorBoundary key={boundaryKey(presentation.primary)}>
-          {renderEntry(presentation.primary, screenIsActive)}
+          {renderEntry(presentation.primary, screenIsActive, forOverlayBackground)}
         </ErrorBoundary>
       </ContentSizeProvider>
     );
+  }
+  const screenRegion = buildScreenRegion(false);
 
   // `command-palette`, `help` and `quick-post` are rendered from here rather than from
   // their `ModalEntry.render` closure: those closures are captured when the modal is
@@ -2936,7 +3253,7 @@ export function App({
                                 background={
                                   <PlainModeProvider plain={plainEffective}>
                                     <ActiveThemeProvider theme={activeTheme}>
-                                      {screenRegion}
+                                      {buildScreenRegion(true)}
                                     </ActiveThemeProvider>
                                   </PlainModeProvider>
                                 }
@@ -2971,9 +3288,7 @@ export function App({
                                     setDrawerRequested(false);
                                     openProfile(actor.id, actor);
                                   }}
-                                  onReadStateChanged={() =>
-                                    setUnreadNonce((current) => current + 1)
-                                  }
+                                  onReadStateChanged={handleReadStateChanged}
                                 />
                               )}
                             </Drawer>
@@ -2988,7 +3303,7 @@ export function App({
                               {session === undefined ? null : (
                                 <MessagesScreen
                                   api={messagesApi}
-                                  isActive={screenIsActive && !pendingGo}
+                                  isActive={overlayEntry === undefined}
                                   viewerActorId={session.userId}
                                   dmRetentionDays={dmRetentionDays}
                                   glyphSet={glyphSet}
@@ -3011,10 +3326,10 @@ export function App({
                                       push(s, { screen: 'safetyNumber', targetActorId: actorId }),
                                     );
                                   }}
-                                  onReadStateChanged={() =>
-                                    setUnreadNonce((current) => current + 1)
-                                  }
+                                  onReadStateChanged={handleReadStateChanged}
                                   refreshToken={feedNonce}
+                                  onActiveConversationChange={handleDrawerActiveConversationChange}
+                                  localUnreadRefreshToken={localUnreadRefreshToken}
                                 />
                               )}
                             </Drawer>

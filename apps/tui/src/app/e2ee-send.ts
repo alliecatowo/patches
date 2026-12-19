@@ -22,20 +22,26 @@
  */
 import { randomUUID } from 'node:crypto';
 
-import type { E2eeMailboxTransport, E2eeSendTransport, InboxMessageRow } from '../e2ee/runtime.js';
+import type {
+  E2eeMailboxTransport,
+  E2eeSendTransport,
+  InboxMessageRow,
+  InboxRow,
+} from '../e2ee/runtime.js';
 import { E2eeNotEnrolledError } from '../e2ee/runtime.js';
 import {
   inboundMessageRow,
-  inboundMessagesToRecords,
   loadInboundMessages,
-  recordInboundMessages,
+  type InboundMessageRecord,
 } from '../e2ee/inbound-messages.js';
-import { clearUnread, loadUnread, setUnread } from '../e2ee/conversation-unread.js';
+import { loadInboxNotices } from '../e2ee/inbox-notices.js';
+import { clearUnread, loadUnread } from '../e2ee/conversation-unread.js';
 import {
   loadOwnMessages,
   mergeOwnMessages,
   ownMessageRow,
   recordOwnMessage,
+  type OwnMessageRecord,
 } from '../e2ee/own-messages.js';
 import {
   acceptPeerIdentityReset,
@@ -160,6 +166,22 @@ export interface RotateRootOutcome {
   readonly deviceId?: string;
 }
 
+export interface BackgroundPollOptions {
+  /** Returns the conversation id currently open and being read live, if any. */
+  readonly activeConversation?: (() => string | undefined) | undefined;
+  /** Optional predicate when multiple DM surfaces (e.g. main screen + drawer) can be open. */
+  readonly isConversationActive?: ((conversationId: string) => boolean) | undefined;
+  /** Returns true once this background poll's session/effect has been cancelled or switched. */
+  readonly stopped: () => boolean;
+  /** Invoked strictly after a fresh peer chat message durably commits unread in the vault. */
+  readonly onCommitted?: ((conversationId: string) => void) | undefined;
+}
+
+export interface BackgroundPollResult {
+  readonly committedConversationIds: readonly string[];
+  readonly error?: string | undefined;
+}
+
 export interface VaultE2eeSender {
   /** The sticky fault from opening, if any — rendered as an explicit
    * inaccessible-history banner until the viewer explicitly wipes and resets. */
@@ -203,6 +225,12 @@ export interface VaultE2eeSender {
     conversationId?: string,
     opts?: { readonly reading?: boolean },
   ): Promise<E2eeSessionRuntimePollResult>;
+  /**
+   * Drains non-active conversations in background (`reading: false`) mode (issue #403),
+   * serialized through this sender's exclusive queue. Exits immediately as a no-op if
+   * `opts.stopped()` is already true or if no enrolled identity is bound.
+   */
+  pollBackground(opts: BackgroundPollOptions): Promise<BackgroundPollResult>;
   /**
    * "Reset secure session" (audit P2-H1): drops this device's sessions for the conversation
    * so the next send runs a fresh handshake that the peer adopts. History is untouched.
@@ -270,6 +298,25 @@ export function createVaultE2eeSender(options: CreateVaultE2eeSenderOptions): Va
   // so their open-time faults surface through the same sticky-fault path).
   const openedStores = new WeakSet<object>();
   let expiredCertificate = false;
+  // Serializes every vault-touching public operation on this sender so concurrent
+  // thread-open unread clears, mailbox polls, sends, and lifecycle flows never race
+  // on lazy open, ratchet commits, or key-record writes. Internal helpers (`ensureOpen`,
+  // `ensureRuntime`, `bindSubmitted`) stay non-queued to avoid re-entrancy deadlocks.
+  let operationTail: Promise<unknown> = Promise.resolve();
+
+  function exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = operationTail.then(operation, operation);
+    operationTail = result.catch(() => undefined);
+    return result;
+  }
+
+  function closeNow(): void {
+    if (owned && vault !== undefined) vault.close();
+    owned = false;
+    vault = undefined;
+    runtime = undefined;
+    binding = undefined;
+  }
 
   function noteFault(error: unknown): void {
     if (error instanceof VaultCorruptionError) fault = 'corrupt';
@@ -346,243 +393,300 @@ export function createVaultE2eeSender(options: CreateVaultE2eeSenderOptions): Va
     fault: () => fault,
     enrolled: () => binding !== undefined,
     certificateExpired: () => expiredCertificate,
-    async renewCertificate(input): Promise<RenewalOutcome> {
-      const store = await ensureOpen();
-      const outcome = await renewDeviceIdentity({
-        actorId: input.actorId,
-        transport: input.transport,
-        vault: store,
-        nowMs: options.nowMs ?? Date.now,
-      });
-      if (outcome.status === 'renewed') {
-        // The old identity's ratchets are gone and the runtime is bound to the old device.
-        binding = undefined;
-        runtime = undefined;
-        await bindSubmitted();
-      }
-      return outcome;
-    },
-    async restoreEnrollment(): Promise<LocalDeviceIdentity | undefined> {
-      try {
-        return await bindSubmitted();
-      } catch (error) {
-        noteFault(error);
-        throw error;
-      }
-    },
-    async enroll(input): Promise<EnrollOutcome> {
-      const store = await ensureOpen();
-      if (expiredCertificate) {
-        const nowMs = options.nowMs ?? Date.now;
-        // An authority device replaces its own lapsed keys; a linked one gets the
-        // history-keeping reset so enrollment resumes as not-enrolled -> needs-authority.
-        const renewal = await renewDeviceIdentity({
+    renewCertificate(input): Promise<RenewalOutcome> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        const outcome = await renewDeviceIdentity({
           actorId: input.actorId,
           transport: input.transport,
           vault: store,
-          nowMs,
+          nowMs: options.nowMs ?? Date.now,
         });
-        binding = undefined;
-        runtime = undefined;
-        if (renewal.status === 'renewed') {
-          const identity = await bindSubmitted();
-          if (identity !== undefined) return { status: 'already-enrolled', identity };
-        } else {
-          await discardExpiredIdentityKeepingHistory(store, nowMs());
-          expiredCertificate = false;
+        if (outcome.status === 'renewed') {
+          // The old identity's ratchets are gone and the runtime is bound to the old device.
+          binding = undefined;
+          runtime = undefined;
+          await bindSubmitted();
         }
-      }
-      const outcome = await enrollThisDevice({
-        actorId: input.actorId,
-        transport: input.transport,
-        vault: store,
-        ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
-      });
-      if (outcome.status === 'enrolled' || outcome.status === 'already-enrolled') {
-        await bindSubmitted();
-      }
-      return outcome;
-    },
-    async beginLink(input): Promise<BeginDeviceLinkOfferResult> {
-      const store = await ensureOpen();
-      return beginDeviceLinkOffer({
-        actorId: input.actorId,
-        transport: input.transport,
-        vault: store,
-        nowMs: options.nowMs ?? Date.now,
+        return outcome;
       });
     },
-    async pollLink(input): Promise<LinkPollOutcome> {
-      const store = await ensureOpen();
-      const result = await pollLinkedEnrollment({
-        actorId: input.actorId,
-        transport: input.transport,
-        vault: store,
-        nowMs: options.nowMs ?? Date.now,
-      });
-      if (result !== 'enrolled') return { result };
-      const identity = await bindSubmitted();
-      return { result, ...(identity === undefined ? {} : { deviceId: identity.deviceId }) };
-    },
-    async rotateRoot(input): Promise<RotateRootOutcome> {
-      const store = await ensureOpen();
-      const result = await rotateMessagingRoot({
-        actorId: input.actorId,
-        transport: input.transport,
-        vault: store,
-        nowMs: options.nowMs ?? Date.now,
-        ...(input.previousRoot === undefined ? {} : { previousRoot: input.previousRoot }),
-      });
-      const identity = await bindSubmitted();
-      return { result, ...(identity === undefined ? {} : { deviceId: identity.deviceId }) };
-    },
-    async listPendingLinks(input): Promise<readonly PendingLinkOfferSummary[]> {
-      const store = await ensureOpen();
-      return listLinkOffers({
-        actorId: input.actorId,
-        transport: input.transport,
-        vault: store,
-        nowMs: options.nowMs ?? Date.now,
-      });
-    },
-    async approveLink(input): Promise<ApproveLinkOfferResult> {
-      const store = await ensureOpen();
-      return approveLinkOffer({
-        actorId: input.actorId,
-        linkId: input.linkId,
-        transport: input.transport,
-        vault: store,
-        nowMs: options.nowMs ?? Date.now,
-      });
-    },
-    async send(conversationId, body): Promise<InboxMessageRow> {
-      const active = await ensureRuntime();
-      const store = await ensureOpen();
-      const clientMessageId = randomUUID();
-      const sentAtMs = (options.nowMs ?? Date.now)();
-      try {
-        await active.send(conversationId, body, clientMessageId);
-      } catch (error) {
-        noteFault(error);
-        // A device is not in its own fanout (issue #332): if this is not written the
-        // viewer's own text is gone, and a failed send is exactly when losing it hurts
-        // most. Best-effort — a vault that cannot be written must not mask the send
-        // error that the caller has to see.
+    restoreEnrollment(): Promise<LocalDeviceIdentity | undefined> {
+      return exclusive(async () => {
         try {
-          await recordOwnMessage(store, conversationId, {
-            clientMessageId,
-            body,
-            sentAtMs,
-            deliveryState: 'failed',
-          });
-        } catch (writeError) {
-          noteFault(writeError);
+          return await bindSubmitted();
+        } catch (error) {
+          noteFault(error);
+          throw error;
         }
-        throw error;
-      }
-      const record = {
-        clientMessageId,
-        body,
-        sentAtMs,
-        deliveryState: 'sent',
-      } as const;
-      await recordOwnMessage(store, conversationId, record);
-      return ownMessageRow(record);
-    },
-    async peerResetPending(actorId: string, root: ServedIdentityRoot): Promise<boolean> {
-      const store = await ensureOpen();
-      const pin = await loadPeerIdentityPin(store, actorId);
-      return pin !== undefined && isUnverifiedReset(pin, root, (options.nowMs ?? Date.now)());
-    },
-    async acceptPeerIdentityReset(actorId: string, root: ServedIdentityRoot): Promise<void> {
-      const store = await ensureOpen();
-      await acceptPeerIdentityReset({
-        vault: store,
-        actorId,
-        root,
-        nowMs: (options.nowMs ?? Date.now)(),
       });
     },
-    async resetSession(conversationId: string): Promise<number> {
-      const active = await ensureRuntime();
-      return active.resetSessions(conversationId);
+    enroll(input): Promise<EnrollOutcome> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        if (expiredCertificate) {
+          const nowMs = options.nowMs ?? Date.now;
+          // An authority device replaces its own lapsed keys; a linked one gets the
+          // history-keeping reset so enrollment resumes as not-enrolled -> needs-authority.
+          const renewal = await renewDeviceIdentity({
+            actorId: input.actorId,
+            transport: input.transport,
+            vault: store,
+            nowMs,
+          });
+          binding = undefined;
+          runtime = undefined;
+          if (renewal.status === 'renewed') {
+            const identity = await bindSubmitted();
+            if (identity !== undefined) return { status: 'already-enrolled', identity };
+          } else {
+            await discardExpiredIdentityKeepingHistory(store, nowMs());
+            expiredCertificate = false;
+          }
+        }
+        const outcome = await enrollThisDevice({
+          actorId: input.actorId,
+          transport: input.transport,
+          vault: store,
+          ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+        });
+        if (outcome.status === 'enrolled' || outcome.status === 'already-enrolled') {
+          await bindSubmitted();
+        }
+        return outcome;
+      });
     },
-    async pollMailbox(
+    beginLink(input): Promise<BeginDeviceLinkOfferResult> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        return beginDeviceLinkOffer({
+          actorId: input.actorId,
+          transport: input.transport,
+          vault: store,
+          nowMs: options.nowMs ?? Date.now,
+        });
+      });
+    },
+    pollLink(input): Promise<LinkPollOutcome> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        const result = await pollLinkedEnrollment({
+          actorId: input.actorId,
+          transport: input.transport,
+          vault: store,
+          nowMs: options.nowMs ?? Date.now,
+        });
+        if (result !== 'enrolled') return { result };
+        const identity = await bindSubmitted();
+        return { result, ...(identity === undefined ? {} : { deviceId: identity.deviceId }) };
+      });
+    },
+    rotateRoot(input): Promise<RotateRootOutcome> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        const result = await rotateMessagingRoot({
+          actorId: input.actorId,
+          transport: input.transport,
+          vault: store,
+          nowMs: options.nowMs ?? Date.now,
+          ...(input.previousRoot === undefined ? {} : { previousRoot: input.previousRoot }),
+        });
+        const identity = await bindSubmitted();
+        return { result, ...(identity === undefined ? {} : { deviceId: identity.deviceId }) };
+      });
+    },
+    listPendingLinks(input): Promise<readonly PendingLinkOfferSummary[]> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        return listLinkOffers({
+          actorId: input.actorId,
+          transport: input.transport,
+          vault: store,
+          nowMs: options.nowMs ?? Date.now,
+        });
+      });
+    },
+    approveLink(input): Promise<ApproveLinkOfferResult> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        return approveLinkOffer({
+          actorId: input.actorId,
+          linkId: input.linkId,
+          transport: input.transport,
+          vault: store,
+          nowMs: options.nowMs ?? Date.now,
+        });
+      });
+    },
+    send(conversationId, body): Promise<InboxMessageRow> {
+      return exclusive(async () => {
+        const active = await ensureRuntime();
+        const store = await ensureOpen();
+        const clientMessageId = randomUUID();
+        const sentAtMs = (options.nowMs ?? Date.now)();
+        try {
+          await active.send(conversationId, body, clientMessageId);
+        } catch (error) {
+          noteFault(error);
+          // A device is not in its own fanout (issue #332): if this is not written the
+          // viewer's own text is gone, and a failed send is exactly when losing it hurts
+          // most. Best-effort — a vault that cannot be written must not mask the send
+          // error that the caller has to see.
+          try {
+            await recordOwnMessage(store, conversationId, {
+              clientMessageId,
+              body,
+              sentAtMs,
+              deliveryState: 'failed',
+            });
+          } catch (writeError) {
+            noteFault(writeError);
+          }
+          throw error;
+        }
+        const record = {
+          clientMessageId,
+          body,
+          sentAtMs,
+          deliveryState: 'sent',
+        } as const;
+        await recordOwnMessage(store, conversationId, record);
+        return ownMessageRow(record);
+      });
+    },
+    peerResetPending(actorId: string, root: ServedIdentityRoot): Promise<boolean> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        const pin = await loadPeerIdentityPin(store, actorId);
+        return pin !== undefined && isUnverifiedReset(pin, root, (options.nowMs ?? Date.now)());
+      });
+    },
+    acceptPeerIdentityReset(actorId: string, root: ServedIdentityRoot): Promise<void> {
+      return exclusive(async () => {
+        const store = await ensureOpen();
+        await acceptPeerIdentityReset({
+          vault: store,
+          actorId,
+          root,
+          nowMs: (options.nowMs ?? Date.now)(),
+        });
+      });
+    },
+    resetSession(conversationId: string): Promise<number> {
+      return exclusive(async () => {
+        const active = await ensureRuntime();
+        return active.resetSessions(conversationId);
+      });
+    },
+    pollMailbox(
       conversationId?: string,
       opts?: { readonly reading?: boolean },
     ): Promise<E2eeSessionRuntimePollResult> {
-      const active = await ensureRuntime();
-      const result = await active.pollMailbox({
-        ...(conversationId === undefined ? {} : { conversationId }),
-      });
-      if (conversationId === undefined) return result;
-      const store = await ensureOpen();
-      const own = await loadOwnMessages(store, conversationId);
-      // Durable copy of what this device received: the drain has already acknowledged
-      // these envelopes, so persisting before they can be dropped is what stops a
-      // received message from disappearing, and a thread that reopens after a restart
-      // re-reads it from the vault (issue #352).
-      if (result.rows.length > 0) {
-        const inbound = inboundMessagesToRecords(result.rows);
-        if (inbound.length > 0) {
-          if (opts?.reading === false) {
-            // Messages drained for a conversation the viewer is not currently reading are
-            // unread on this device; the durable count is what survives a reload (#383).
-            const known = new Set(
-              (await loadInboundMessages(store, conversationId)).map((r) => r.id),
-            );
-            const fresh = inbound.filter((record) => !known.has(record.id)).length;
-            const prior = (await loadUnread(store, conversationId)) ?? 0;
-            if (fresh > 0) await setUnread(store, conversationId, prior + fresh);
-          }
-          await recordInboundMessages(store, conversationId, inbound);
-        }
-      }
-      const inboundRecords = await loadInboundMessages(store, conversationId);
-      const all = [...inboundRecords.map(inboundMessageRow), ...result.rows];
-      const seen = new Set<string>();
-      const drained = all.filter((row) => {
-        if (seen.has(row.id)) return false;
-        seen.add(row.id);
-        return true;
-      });
-      // Own messages are per-conversation, so they merge only into a thread-scoped
-      // drain — an account-wide drain has no single conversation to attribute them to.
-      if (own.length === 0 && drained.length === 0) return result;
-      return { ...result, rows: mergeOwnMessages(own, drained) };
-    },
-    async conversationUnread(conversationId: string): Promise<number | undefined> {
-      return loadUnread(await ensureOpen(), conversationId);
-    },
-    async clearConversationUnread(conversationId: string): Promise<void> {
-      await clearUnread(await ensureOpen(), conversationId);
-    },
-    async wipe(): Promise<void> {
-      // Route the wipe through the LIVE store (audit P1-2): the same object that holds
-      // the lock and the in-memory secrets performs the destruction.
-      let target = vault;
-      let createdHere = false;
-      if (target === undefined) {
-        target = await createRatchetSessionVault({
-          account: options.account,
-          allowInsecureKeyFile: options.allowInsecureKeyFile,
+      return exclusive(async () => {
+        const active = await ensureRuntime();
+        // `E2eeSessionRuntime.pollMailbox` durably commits each envelope's ratchet advance,
+        // session index, received message/notice, and (when `reading === false`) unread bump
+        // atomically in one vault generation BEFORE acknowledging the mailbox (issue #403).
+        const result = await active.pollMailbox({
+          ...(conversationId === undefined ? {} : { conversationId }),
+          countUnread: opts?.reading === false,
         });
-        createdHere = true;
-      }
-      try {
-        await target.wipe();
-      } finally {
-        if (createdHere) target.close();
-      }
-      this.close();
-      fault = undefined;
+        if (conversationId === undefined) return result;
+        const store = await ensureOpen();
+        let own: readonly OwnMessageRecord[];
+        let inboundRecords: readonly InboundMessageRecord[];
+        let notices: readonly InboxRow[];
+        try {
+          own = await loadOwnMessages(store, conversationId);
+          inboundRecords = await loadInboundMessages(store, conversationId);
+          notices = await loadInboxNotices(store, conversationId);
+        } catch (error) {
+          noteFault(error);
+          throw error;
+        }
+        const all: readonly InboxRow[] = [
+          ...inboundRecords.map(inboundMessageRow),
+          ...notices,
+          ...result.rows,
+        ];
+        const seen = new Set<string>();
+        const drained = all.filter((row) => {
+          if (seen.has(row.id)) return false;
+          seen.add(row.id);
+          return true;
+        });
+        // Own messages are per-conversation, so they merge only into a thread-scoped
+        // drain — an account-wide drain has no single conversation to attribute them to.
+        if (own.length === 0 && drained.length === 0) return result;
+        return { ...result, rows: mergeOwnMessages(own, drained) };
+      });
+    },
+    pollBackground(opts: BackgroundPollOptions): Promise<BackgroundPollResult> {
+      return exclusive(async () => {
+        if (opts.stopped() || binding === undefined) {
+          return { committedConversationIds: [] };
+        }
+        let active: E2eeSessionRuntime;
+        try {
+          active = await ensureRuntime();
+        } catch (error) {
+          noteFault(error);
+          if (opts.stopped()) return { committedConversationIds: [] };
+          throw error;
+        }
+        if (opts.stopped()) {
+          return { committedConversationIds: [] };
+        }
+        const committed = new Set<string>();
+        const result = await active.pollMailbox({
+          countUnread: true,
+          skip: (conversationId) =>
+            conversationId === opts.activeConversation?.() ||
+            opts.isConversationActive?.(conversationId) === true,
+          stopped: opts.stopped,
+          onCommitted: (conversationId) => {
+            committed.add(conversationId);
+            opts.onCommitted?.(conversationId);
+          },
+        });
+        return {
+          committedConversationIds: [...committed],
+          ...(result.error === undefined ? {} : { error: result.error }),
+        };
+      });
+    },
+    conversationUnread(conversationId: string): Promise<number | undefined> {
+      return exclusive(async () => loadUnread(await ensureOpen(), conversationId));
+    },
+    clearConversationUnread(conversationId: string): Promise<void> {
+      return exclusive(async () => {
+        await clearUnread(await ensureOpen(), conversationId);
+      });
+    },
+    wipe(): Promise<void> {
+      return exclusive(async () => {
+        // Route the wipe through the LIVE store (audit P1-2): the same object that holds
+        // the lock and the in-memory secrets performs the destruction.
+        let target = vault;
+        let createdHere = false;
+        if (target === undefined) {
+          target = await createRatchetSessionVault({
+            account: options.account,
+            allowInsecureKeyFile: options.allowInsecureKeyFile,
+          });
+          createdHere = true;
+        }
+        try {
+          await target.wipe();
+        } finally {
+          if (createdHere) target.close();
+        }
+        closeNow();
+        fault = undefined;
+      });
     },
     close(): void {
-      if (owned && vault !== undefined) vault.close();
-      owned = false;
-      vault = undefined;
-      runtime = undefined;
-      binding = undefined;
+      closeNow();
     },
   };
 }
