@@ -254,6 +254,8 @@ export {
   federationDeliverPayloadSchema,
   type FederationDeliverPayload,
   exportAccountPayloadSchema,
+  deleteExportObjectPayloadSchema,
+  type DeleteExportObjectPayload,
   type ExportAccountPayload,
   purgeAccountPayloadSchema,
   type PurgeAccountPayload,

@@ -3,7 +3,7 @@ import { createGunzip } from 'node:zlib';
 import type { AccountExport } from '@patches/database';
 import type { StorageClient } from '@patches/media';
 import { extract as tarExtract } from 'tar-stream';
-import { describe, expect, it, vi, type Mock } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { buildTarGz, ExportAccountHandler, type ArchiveFile } from './export-account.handler.js';
 
@@ -111,7 +111,7 @@ describe('ExportAccountHandler', () => {
     expect(storage.putObject).not.toHaveBeenCalled();
   });
 
-  it('deletes replaced archives only after the transaction commits (ADR 0039 rule 1)', async () => {
+  it('enqueues a delete job for a replaced archive inside the transaction', async () => {
     const exportsRepo = {
       findOne: vi.fn().mockResolvedValue({
         id: payload.exportId,
@@ -129,24 +129,29 @@ describe('ExportAccountHandler', () => {
       ]),
     };
 
-    const storage = fakeStorage();
     let insideTransaction = false;
-    (storage.deleteObject as Mock).mockImplementation((_objectKey: string) => {
-      // ADR 0039 rule 1: the DELETE must not run while a transaction holds the connection.
-      expect(insideTransaction).toBe(false);
-      return Promise.resolve(undefined);
-    });
-
+    const enqueued: unknown[] = [];
+    const insert = {
+      insert: () => insert,
+      into: () => insert,
+      values: (row: unknown) => {
+        enqueued.push({ row, insideTransaction });
+        return insert;
+      },
+      orIgnore: () => insert,
+      execute: () => Promise.resolve({ raw: [{}] }),
+    };
+    const manager = { getRepository: () => exportsRepo, createQueryBuilder: () => insert };
     const dataSource = {
       getRepository: () => exportsRepo,
-      transaction: vi.fn((fn: (manager: unknown) => unknown) => {
+      transaction: vi.fn(async (fn: (manager: unknown) => Promise<unknown>) => {
         insideTransaction = true;
-        const result = fn({ getRepository: () => exportsRepo });
+        await fn(manager);
         insideTransaction = false;
-        return result;
       }),
     };
 
+    const storage = fakeStorage();
     const handler = new ExportAccountHandler(dataSource as never, storage);
     vi.spyOn(
       handler as unknown as { buildArchiveFiles: () => Promise<ArchiveFile[]> },
@@ -155,11 +160,21 @@ describe('ExportAccountHandler', () => {
 
     await handler.handle(payload, { jobId: '1', attempt: 1 });
 
-    expect(storage.deleteObject).toHaveBeenCalledTimes(1);
-    expect(storage.deleteObject).toHaveBeenCalledWith('exports/actor/prior.tar.gz');
     expect(exportsRepo.update).toHaveBeenCalledWith(
       { id: 'prior-export' },
       { status: 'EXPIRED', objectKey: null },
     );
+    expect(enqueued).toEqual([
+      {
+        insideTransaction: true,
+        row: expect.objectContaining({
+          type: 'DELETE_EXPORT_OBJECT',
+          payload: { objectKey: 'exports/actor/prior.tar.gz' },
+          idempotencyKey: 'DELETE_EXPORT_OBJECT:prior-export',
+        }) as unknown,
+      },
+    ]);
+    // No storage delete here: the job owns it (ADR 0039 rule 1).
+    expect(storage.deleteObject).not.toHaveBeenCalled();
   });
 });

@@ -19,6 +19,10 @@ export const JOB_TYPES = [
    * uploads it to object storage. Enqueued by `PrivacyService.ExportAccount` in the same
    * transaction as the `PENDING` row it fills in. */
   'EXPORT_ACCOUNT',
+  /** Deletes an export archive replaced by a newer one (§204). Enqueued by the worker's
+   * `EXPORT_ACCOUNT` handler in the transaction that clears the old row's `objectKey`, so a
+   * failed storage delete is retried instead of orphaning the object. */
+  'DELETE_EXPORT_OBJECT',
   /** P14-010 (`INITIAL_VISION.md` §197.4): purges an account once its grace period has
    * elapsed. Enqueued by `PrivacyService.RequestAccountDeletion` with `available_at` set to
    * the request's `purge_after` — the outbox's own delay mechanism doubles as the grace-period

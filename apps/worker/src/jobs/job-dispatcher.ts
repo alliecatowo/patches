@@ -4,6 +4,7 @@ import type { JobType } from '@patches/database';
 import { CleanExpiredNotificationsHandler } from './handlers/clean-expired-notifications.handler.js';
 import { CleanExpiredTokensHandler } from './handlers/clean-expired-tokens.handler.js';
 import { CleanExpiredUploadsHandler } from './handlers/clean-expired-uploads.handler.js';
+import { DeleteExportObjectHandler } from './handlers/delete-export-object.handler.js';
 import { ExportAccountHandler } from './handlers/export-account.handler.js';
 import { FederationDeliverHandler } from './handlers/federation-deliver.handler.js';
 import { ProcessMediaHandler } from './handlers/process-media.handler.js';
@@ -35,6 +36,7 @@ export class JobDispatcher {
     purgeAccount: PurgeAccountHandler,
     rotateE2eeFrankingKey: RotateE2eeFrankingKeyHandler,
     e2eeRetentionSweep: E2eeRetentionSweepHandler,
+    deleteExportObject: DeleteExportObjectHandler,
   ) {
     this.handlers = new Map<JobType, JobHandler>([
       [sendVerificationEmail.type, sendVerificationEmail],
@@ -48,6 +50,7 @@ export class JobDispatcher {
       [purgeAccount.type, purgeAccount],
       [rotateE2eeFrankingKey.type, rotateE2eeFrankingKey],
       [e2eeRetentionSweep.type, e2eeRetentionSweep],
+      [deleteExportObject.type, deleteExportObject],
     ]);
   }
 

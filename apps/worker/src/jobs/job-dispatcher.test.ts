@@ -6,6 +6,7 @@ import { JobDispatcher } from './job-dispatcher.js';
 import type { CleanExpiredNotificationsHandler } from './handlers/clean-expired-notifications.handler.js';
 import type { CleanExpiredTokensHandler } from './handlers/clean-expired-tokens.handler.js';
 import type { CleanExpiredUploadsHandler } from './handlers/clean-expired-uploads.handler.js';
+import type { DeleteExportObjectHandler } from './handlers/delete-export-object.handler.js';
 import type { ExportAccountHandler } from './handlers/export-account.handler.js';
 import type { FederationDeliverHandler } from './handlers/federation-deliver.handler.js';
 import type { ProcessMediaHandler } from './handlers/process-media.handler.js';
@@ -35,6 +36,7 @@ describe('JobDispatcher', () => {
     const purgeAccount = fakeHandler('PURGE_ACCOUNT');
     const rotateE2eeFrankingKey = fakeHandler('E2EE_ROTATE_FRANKING_KEY');
     const e2eeRetentionSweep = fakeHandler('E2EE_RETENTION_SWEEP');
+    const deleteExportObject = fakeHandler('DELETE_EXPORT_OBJECT');
 
     const dispatcher = new JobDispatcher(
       sendVerificationEmail as SendVerificationEmailHandler,
@@ -48,6 +50,7 @@ describe('JobDispatcher', () => {
       purgeAccount as PurgeAccountHandler,
       rotateE2eeFrankingKey as RotateE2eeFrankingKeyHandler,
       e2eeRetentionSweep as E2eeRetentionSweepHandler,
+      deleteExportObject as DeleteExportObjectHandler,
     );
 
     expect(dispatcher.find('SEND_VERIFICATION_EMAIL')).toBe(sendVerificationEmail);
@@ -61,6 +64,7 @@ describe('JobDispatcher', () => {
     expect(dispatcher.find('PURGE_ACCOUNT')).toBe(purgeAccount);
     expect(dispatcher.find('E2EE_ROTATE_FRANKING_KEY')).toBe(rotateE2eeFrankingKey);
     expect(dispatcher.find('E2EE_RETENTION_SWEEP')).toBe(e2eeRetentionSweep);
+    expect(dispatcher.find('DELETE_EXPORT_OBJECT')).toBe(deleteExportObject);
   });
 
   it('returns undefined for a type unknown to the dispatcher', () => {
@@ -76,6 +80,7 @@ describe('JobDispatcher', () => {
       fakeHandler('PURGE_ACCOUNT') as PurgeAccountHandler,
       fakeHandler('E2EE_ROTATE_FRANKING_KEY') as RotateE2eeFrankingKeyHandler,
       fakeHandler('E2EE_RETENTION_SWEEP') as E2eeRetentionSweepHandler,
+      fakeHandler('DELETE_EXPORT_OBJECT') as DeleteExportObjectHandler,
     );
 
     expect(dispatcher.find('SOMETHING_UNKNOWN')).toBeUndefined();

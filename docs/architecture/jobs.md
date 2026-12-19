@@ -138,6 +138,10 @@ Concretely:
 - `EXPORT_ACCOUNT`: the `account_exports` row it fills in only ever moves `PENDING` →
   `READY`/terminal once, checked at the top of the handler — a redelivery of an
   already-non-`PENDING` row is a no-op.
+- `DELETE_EXPORT_OBJECT`: deletes an archive that a newer export replaced. `EXPORT_ACCOUNT`
+  enqueues it in the transaction that clears the old row's `objectKey`, so a storage failure is
+  retried with the usual backoff instead of orphaning the object. Deleting an already-missing
+  object is a no-op; a dead-lettered row keeps the `objectKey`.
 - `PURGE_ACCOUNT`: re-checks the owning `account_deletion_requests` row's
   `cancelled_at`/`purged_at` at execution time (not just at enqueue time) and no-ops on
   either — the first covers a `CancelAccountDeletion` that landed after the job was
@@ -199,6 +203,7 @@ Amendment C, privacy and consent (§197, P14-010):
 
 ```text
 EXPORT_ACCOUNT
+DELETE_EXPORT_OBJECT
 PURGE_ACCOUNT
 ```
 
